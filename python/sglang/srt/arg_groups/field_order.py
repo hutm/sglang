@@ -607,5 +607,6 @@ POSITIONAL_FIELD_ORDER = (
     "checkpoint_prepare_on_startup",
     "weight_cache_kv_restore",
     "weight_cache_kv_restore_role",
+    "enable_kv_cache_cpu_backup",
 )
 # fmt: on
