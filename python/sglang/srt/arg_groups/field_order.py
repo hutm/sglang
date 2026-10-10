@@ -606,5 +606,6 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_radix_cache_prompt_only",
     "checkpoint_prepare_on_startup",
     "enable_kv_cache_cpu_backup",
+    "memory_saver_backend",
 )
 # fmt: on

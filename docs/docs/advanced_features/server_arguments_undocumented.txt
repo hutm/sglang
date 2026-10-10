@@ -54,6 +54,7 @@
 --linear-attn-verify-backend
 --linear-replayssm-cache-len
 --max-ep-size
+--memory-saver-backend
 --min-free-slots-delay
 --mm-feature-transport
 --mm-global-cache-backend
