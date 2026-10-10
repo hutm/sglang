@@ -379,14 +379,20 @@ def _resolve_fused_scale(
     return None
 
 
-def _kv_buffer_alloc() -> Callable[..., torch.Tensor]:
-    """Allocator for KV buffers. With weight cache KV restore, buffers come
-    from (and are kept alive by) the daemon."""
+def _kv_buffer_alloc(memory_saver_adapter) -> Callable[..., torch.Tensor]:
+    """Allocator for KV buffers created inside the KV cache region.
+
+    Zero-fills unless the memory saver backend hands back memory that already
+    holds valid KV (``allocation_preserves_contents``). With weight cache KV
+    restore, buffers come from (and are kept alive by) the daemon.
+    """
     from sglang.srt.weight_cache import kv_restore
 
     session = kv_restore.current_session()
     if session is not None:
         return session.allocate
+    if memory_saver_adapter.allocation_preserves_contents(GPU_MEMORY_TYPE_KV_CACHE):
+        return torch.empty
     return torch.zeros
 
 
@@ -2696,7 +2702,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
 
     def _create_buffers_normal(self):
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
-            alloc = _kv_buffer_alloc()
+            alloc = _kv_buffer_alloc(self.memory_saver_adapter)
             with (
                 torch.cuda.use_mem_pool(self.custom_mem_pool)
                 if self.enable_custom_mem_pool
@@ -5037,7 +5043,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 else nullcontext()
             ):
                 # The padded slot 0 is used for writing dummy outputs from padded tokens.
-                alloc = _kv_buffer_alloc()
+                alloc = _kv_buffer_alloc(self.memory_saver_adapter)
                 self.kv_buffer = [
                     alloc(
                         (self.layer_buffer_rows(i), 1, self.kv_cache_dim),

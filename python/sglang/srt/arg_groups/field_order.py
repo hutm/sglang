@@ -600,5 +600,6 @@ POSITIONAL_FIELD_ORDER = (
     "weight_cache_kv_restore",
     "weight_cache_kv_restore_role",
     "enable_kv_cache_cpu_backup",
+    "memory_saver_backend",
 )
 # fmt: on
