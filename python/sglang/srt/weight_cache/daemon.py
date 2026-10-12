@@ -199,6 +199,9 @@ class WeightCacheDaemon:
         self.state_entries: Dict[str, Dict[str, Any]] = {}
         self.preloaded_weights_bytes = 0
         self.transport_backend = None
+        # name -> (shape, dtype) of a client's meta model, before post-load
+        # processing; see _post_processing_annotations.
+        self.pre_processing_layout: Dict[str, Tuple[Tuple[int, ...], str]] = {}
 
     def _init_distributed(self, server_args, model_config):
         """Initialize the distributed backend required for model loading.
@@ -390,6 +393,11 @@ class WeightCacheDaemon:
         )
         tic = time.perf_counter()
 
+        # Clients bind exported tensors to a meta-initialized model, whose
+        # layout is the one before post-load processing; record it before the
+        # load can mutate the quantization config.
+        self.pre_processing_layout = _meta_layout(model_config, load_config)
+
         # Load model using DefaultModelLoader (includes TP sharding + quant post-process)
         loader = get_model_loader(load_config=load_config, model_config=model_config)
         self.model = loader.load_model(
@@ -487,6 +495,13 @@ class WeightCacheDaemon:
             if name not in state_dict_names
         )
         non_persistent_count = len(state_tensors) - len(state_dict_names)
+        # Before packing: vmm_fd consumes state_tensors and drops the model.
+        annotations = _post_processing_annotations(
+            state_tensors,
+            self.pre_processing_layout,
+            dict(self.model.named_parameters(remove_duplicate=False)),
+        )
+        relaid = sum("pre_layout" in extra for extra in annotations.values())
 
         if self.transport_name == VMM_FD_BACKEND:
             # Packing consumes detached storage aliases. The daemon never runs
@@ -504,6 +519,8 @@ class WeightCacheDaemon:
             _TRANSFORMERS_MOE_LAYERS.clear()
             gc.collect()
         self.state_entries = self.transport_backend.prepare_export(state_tensors)
+        for name, extra in annotations.items():
+            self.state_entries[name].update(extra)
 
         if self.transport_name == VMM_FD_BACKEND:
             # vmm_fd entries carry no handle blob: a client maps the packed
@@ -529,6 +546,10 @@ class WeightCacheDaemon:
             f"Exported {len(self.state_entries)} tensors "
             f"({non_persistent_count} non-persistent buffers), "
             f"transport={self.transport_backend.name}, {exported}"
+        )
+        logger.info(
+            f"[WeightCacheDaemon gpu={self.gpu_id}] "
+            f"Of the exported tensors, {relaid} re-laid out by post-load processing"
         )
 
     def _initialize_eplb_expert_location_metadata(self, model_config) -> None:
@@ -949,6 +970,56 @@ def launch_weight_cache_daemons(
             f"Weight cache daemon (pid={exited.pid}) exited with code "
             f"{exited.exitcode}; terminated the remaining daemons."
         )
+
+
+def _meta_layout(model_config, load_config) -> Dict[str, Tuple[Tuple[int, ...], str]]:
+    """Shape and dtype of every parameter and buffer of the model as a client
+    initializes it on the meta device, before post-load processing."""
+    from sglang.srt.model_loader.loader import (
+        _get_quantization_config,
+        _initialize_model,
+    )
+    from sglang.srt.model_loader.utils import set_default_torch_dtype
+
+    quant_config = _get_quantization_config(model_config, load_config)
+    with set_default_torch_dtype(model_config.dtype), torch.device("meta"):
+        model = _initialize_model(model_config, load_config, quant_config)
+    tensors = list(model.named_parameters(remove_duplicate=False))
+    tensors += list(model.named_buffers())
+    return {name: (tuple(t.shape), _dtype_name(t.dtype)) for name, t in tensors}
+
+
+def _dtype_name(dtype: torch.dtype) -> str:
+    return str(dtype).replace("torch.", "")
+
+
+def _post_processing_annotations(
+    state_tensors, pre_layout, params
+) -> Dict[str, Dict[str, Any]]:
+    """Extra entry fields per exported name. ``pre_layout`` marks an entry whose
+    layout post-load processing changed (e.g. block-FP8 scales requantized to
+    DeepGEMM's packed UE8M0 int32 on SM100) with its pre-processing layout,
+    which a client checks its meta model against before binding the processed
+    tensor. ``param_attrs`` carries plain attributes set on parameters (e.g.
+    format_ue8m0), which a client's new Parameter would lose."""
+    annotations: Dict[str, Dict[str, Any]] = {}
+    for name, (tensor, _) in state_tensors.items():
+        extra: Dict[str, Any] = {}
+        pre = pre_layout.get(name)
+        if pre is not None and pre != (tuple(tensor.shape), _dtype_name(tensor.dtype)):
+            extra["pre_layout"] = pre
+        param = params.get(name)
+        if param is not None:
+            attrs = {
+                key: value
+                for key, value in vars(param).items()
+                if isinstance(value, (bool, int, float, str))
+            }
+            if attrs:
+                extra["param_attrs"] = attrs
+        if extra:
+            annotations[name] = extra
+    return annotations
 
 
 if __name__ == "__main__":

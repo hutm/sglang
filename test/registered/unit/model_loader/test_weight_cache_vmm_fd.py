@@ -234,6 +234,7 @@ def _make_daemon(model, backend) -> WeightCacheDaemon:
     daemon.state_entries = {}
     daemon.config = _cache_config()
     daemon.preloaded_weights_bytes = 0
+    daemon.pre_processing_layout = {}
     return daemon
 
 
