@@ -202,6 +202,9 @@ class WeightCacheDaemon:
         # name -> (shape, dtype) of a client's meta model, before post-load
         # processing; see _post_processing_annotations.
         self.pre_processing_layout: Dict[str, Tuple[Tuple[int, ...], str]] = {}
+        # module name -> plain attributes of the meta model; see
+        # _post_processed_module_state.
+        self.pre_processing_attrs: Dict[str, Dict[str, Any]] = {}
 
     def _init_distributed(self, server_args, model_config):
         """Initialize the distributed backend required for model loading.
@@ -396,7 +399,9 @@ class WeightCacheDaemon:
         # Clients bind exported tensors to a meta-initialized model, whose
         # layout is the one before post-load processing; record it before the
         # load can mutate the quantization config.
-        self.pre_processing_layout = _meta_layout(model_config, load_config)
+        self.pre_processing_layout, self.pre_processing_attrs = _meta_snapshot(
+            model_config, load_config
+        )
 
         # Load model using DefaultModelLoader (includes TP sharding + quant post-process)
         loader = get_model_loader(load_config=load_config, model_config=model_config)
@@ -495,6 +500,25 @@ class WeightCacheDaemon:
             if name not in state_dict_names
         )
         non_persistent_count = len(state_tensors) - len(state_dict_names)
+
+        # Plain module attributes post-load processing set, which a client
+        # (it skips that processing) would otherwise lack.
+        module_values, module_tensors, unexported = _post_processed_module_state(
+            self.model, self.pre_processing_attrs
+        )
+        state_tensors.update(
+            (name, (tensor, False)) for name, tensor in module_tensors.items()
+        )
+        # Names only: with vmm_fd a kept reference would pin the original.
+        module_tensor_names = list(module_tensors)
+        del module_tensors
+        if unexported:
+            logger.warning(
+                f"[WeightCacheDaemon gpu={self.gpu_id}] post-load processing set "
+                f"{len(unexported)} module attributes that cannot be exported; "
+                f"clients will lack them: {unexported[:10]}"
+            )
+
         # Before packing: vmm_fd consumes state_tensors and drops the model.
         annotations = _post_processing_annotations(
             state_tensors,
@@ -521,6 +545,9 @@ class WeightCacheDaemon:
         self.state_entries = self.transport_backend.prepare_export(state_tensors)
         for name, extra in annotations.items():
             self.state_entries[name].update(extra)
+        for name in module_tensor_names:
+            self.state_entries[name]["module_attr"] = True
+        _attach_module_values(self.state_entries, module_values)
 
         if self.transport_name == VMM_FD_BACKEND:
             # vmm_fd entries carry no handle blob: a client maps the packed
@@ -549,7 +576,9 @@ class WeightCacheDaemon:
         )
         logger.info(
             f"[WeightCacheDaemon gpu={self.gpu_id}] "
-            f"Of the exported tensors, {relaid} re-laid out by post-load processing"
+            f"Of the exported tensors, {relaid} re-laid out by post-load processing; "
+            f"{sum(map(len, module_values.values())) + len(module_tensor_names)} "
+            f"module attributes set by it"
         )
 
     def _initialize_eplb_expert_location_metadata(self, model_config) -> None:
@@ -972,9 +1001,10 @@ def launch_weight_cache_daemons(
         )
 
 
-def _meta_layout(model_config, load_config) -> Dict[str, Tuple[Tuple[int, ...], str]]:
-    """Shape and dtype of every parameter and buffer of the model as a client
-    initializes it on the meta device, before post-load processing."""
+def _meta_snapshot(model_config, load_config):
+    """The model as a client initializes it on the meta device, before
+    post-load processing: (name -> (shape, dtype) of every parameter and
+    buffer, module name -> plain attributes)."""
     from sglang.srt.model_loader.loader import (
         _get_quantization_config,
         _initialize_model,
@@ -986,7 +1016,71 @@ def _meta_layout(model_config, load_config) -> Dict[str, Tuple[Tuple[int, ...], 
         model = _initialize_model(model_config, load_config, quant_config)
     tensors = list(model.named_parameters(remove_duplicate=False))
     tensors += list(model.named_buffers())
-    return {name: (tuple(t.shape), _dtype_name(t.dtype)) for name, t in tensors}
+    layout = {name: (tuple(t.shape), _dtype_name(t.dtype)) for name, t in tensors}
+    attrs = {
+        name: _plain_attrs(module)
+        for name, module in model.named_modules(remove_duplicate=False)
+    }
+    return layout, attrs
+
+
+# Instance attributes every nn.Module has; not model state.
+_MODULE_INTERNALS = frozenset(vars(torch.nn.Module()))
+_SIMPLE_TYPES = (bool, int, float, str, type(None))
+_MISSING = object()
+
+
+def _plain_attrs(module: torch.nn.Module) -> Dict[str, Any]:
+    return {k: v for k, v in vars(module).items() if k not in _MODULE_INTERNALS}
+
+
+def _post_processed_module_state(model, pre_attrs):
+    """Plain module attributes post-load processing added or changed:
+    (module -> {attr: simple value}, "module.attr" -> CUDA tensor, names of
+    attributes of other kinds that cannot be exported)."""
+    values: Dict[str, Dict[str, Any]] = {}
+    tensors: Dict[str, torch.Tensor] = {}
+    unexported = []
+    for name, module in model.named_modules():
+        before = pre_attrs.get(name, {})
+        for attr, value in _plain_attrs(module).items():
+            old = before.get(attr, _MISSING)
+            if isinstance(value, torch.Tensor):
+                if isinstance(old, torch.Tensor) and old.device.type != "meta":
+                    continue
+                if value.is_cuda:
+                    tensors[f"{name}.{attr}"] = value.detach()
+                else:
+                    unexported.append(f"{name}.{attr}")
+            elif isinstance(value, _SIMPLE_TYPES):
+                if (
+                    old is _MISSING
+                    or not isinstance(old, _SIMPLE_TYPES)
+                    or old != value
+                ):
+                    values.setdefault(name, {})[attr] = value
+            elif old is _MISSING:
+                unexported.append(f"{name}.{attr}")
+    return values, tensors, unexported
+
+
+def _attach_module_values(entries, module_values) -> None:
+    """Ride each module's simple attributes on one of its own tensor entries,
+    which the client binds on that module."""
+    owners = {}
+    for name in entries:
+        module_name = name.rpartition(".")[0]
+        if not entries[name].get("module_attr"):
+            owners.setdefault(module_name, name)
+    for module_name, attrs in module_values.items():
+        owner = owners.get(module_name)
+        if owner is None:
+            logger.warning(
+                f"[WeightCacheDaemon] module {module_name!r} has no exported "
+                f"tensor to carry its post-processing attributes {sorted(attrs)}"
+            )
+            continue
+        entries[owner]["module_attrs"] = attrs
 
 
 def _dtype_name(dtype: torch.dtype) -> str:
