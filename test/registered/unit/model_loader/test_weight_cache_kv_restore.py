@@ -364,6 +364,26 @@ def test_kv_drop_force_cuts_the_attached_writer():
     store.close()
 
 
+def test_kv_drop_is_busy_while_a_fenced_writer_is_connected():
+    store = kv_restore.KvRestoreStore()
+    engine, thread = _sealed_pool(store)
+    _wait_for(lambda: store.status().get("cached_pages") == 1)
+    _end(engine, thread)
+    # A writer whose lease a promotion revoked, still connected.
+    fenced_engine, fenced_conn = socket.socketpair()
+    fenced = kv_restore._Session(fenced_conn)
+    fenced.fenced = True
+    store._pool.fenced.append(fenced)
+    assert store.status()["server_attached"]
+    assert store.drop() == "busy"
+    assert store.drop(force=True) == "ok"
+    assert store.status() == {"retained": False}
+    assert fenced_engine.recv(1) == b""  # its session was cut
+    fenced_engine.close()
+    fenced_conn.close()
+    store.close()
+
+
 def test_daemon_serves_kv_status_and_kv_drop():
     from sglang.srt.weight_cache.daemon import WeightCacheDaemon
 
@@ -603,6 +623,96 @@ def test_commit_waits_for_the_forward_and_eviction_cancels_it(monkeypatch):
     assert len(sent) == 2
 
 
+def _attach(store, role, **extra):
+    engine, daemon = socket.socketpair()
+    send_msg(engine, {"type": "kv_attach", "key": KEY, "role": role, **extra})
+    attach = recv_msg(daemon)
+    thread = threading.Thread(target=store.serve_session, args=(daemon, attach))
+    thread.start()
+    return engine, thread
+
+
+def _writer_with_pool(store):
+    writer, writer_thread = _attach(store, "writer")
+    assert recv_msg(writer) == {"status": "fresh"}
+    _deposit(writer, b"kv0")
+    send_msg(writer, {"type": "kv_layout_done", "count": 1, "token_capacity": 16})
+    return writer, writer_thread
+
+
+def test_promotion_fences_a_live_writer_and_forwards_its_late_writes():
+    # The old writer may be frozen in a collective, never closing its session.
+    # Promotion must not wait for it: the standby becomes the writer at once,
+    # the fenced writer's late evictions and allocations are forwarded for
+    # quarantine, its late commits are ignored, and its EOF is announced.
+    store = kv_restore.KvRestoreStore()
+    standby, standby_thread = _attach(store, "standby", wait_s=10)
+    writer, writer_thread = _writer_with_pool(store)
+    reply = recv_msg(standby)
+    assert reply == {"status": "standby", "buffers": [DESC], "token_capacity": 16}
+    (fd,) = recv_fds(standby, 1)
+    with os.fdopen(fd, "rb") as f:
+        assert f.read() == b"kv0"
+
+    page = (2, -1, (1, 2, 3, 4), None, None)
+    send_msg(writer, {"type": "kv_live", "add": [2, 3, 9], "remove": []})
+    send_msg(writer, {"type": "kv_live", "add": [4], "remove": [3]})
+    send_msg(writer, {"type": "kv_commit", "pages": [page]})
+    time.sleep(0.2)  # let the daemon apply them before the promotion
+
+    send_msg(standby, {"type": "kv_promote"})
+    promoted = recv_msg(standby)
+    assert promoted["status"] == "promoted"
+    assert promoted["directory"] == [page]
+    assert promoted["live"] == [4, 9]  # live minus committed
+    assert promoted["old_writer_alive"] is True
+    assert promoted["writer_gone_s"] is None
+
+    late = (7, 2, (5, 6, 7, 8), None, None)
+    send_msg(writer, {"type": "kv_commit", "pages": [late]})  # ignored
+    send_msg(writer, {"type": "kv_evict", "page_ids": [2]})
+    assert recv_msg(standby) == {"type": "kv_quarantine", "pages": [2]}
+    send_msg(writer, {"type": "kv_live", "add": [11], "remove": []})
+    assert recv_msg(standby) == {"type": "kv_quarantine", "pages": [11]}
+    assert store._pool.directory == {}
+    _end(writer, writer_thread)
+    assert recv_msg(standby) == {"type": "kv_old_writer_gone"}
+
+    # The promoted standby holds the lease now.
+    other, other_thread = _attach(store, "writer")
+    assert recv_msg(other) == {"status": "busy"}
+    _end(other, other_thread)
+    _end(standby, standby_thread)
+
+    # A writer restoring after both left inherits everything still live.
+    writer, writer_thread = _attach(store, "writer")
+    restored = recv_msg(writer)
+    assert restored["status"] == "restore"
+    assert restored["old_writer_alive"] is False
+    assert set(restored["live"]) >= {4, 9, 11}
+    assert restored["writer_gone_s"] >= 0
+    _end(writer, writer_thread)
+    store.close()
+
+
+def test_standby_with_a_different_layout_is_refused():
+    store = kv_restore.KvRestoreStore()
+    writer, writer_thread = _attach(store, "writer")
+    recv_msg(writer)
+    _deposit(writer, b"kv0")
+    send_msg(writer, {"type": "kv_layout_done", "count": 1, "token_capacity": 16})
+    engine, daemon = socket.socketpair()
+    send_msg(engine, {"type": "kv_attach", "key": {"other": 1}, "role": "standby"})
+    thread = threading.Thread(
+        target=store.serve_session, args=(daemon, recv_msg(daemon))
+    )
+    thread.start()
+    assert recv_msg(engine) == {"status": "mismatch"}
+    _end(engine, thread)
+    _end(writer, writer_thread)
+    store.close()
+
+
 def test_live_pages_report_frees_with_the_next_allocation():
     # Allocations are sent at once (before the KV is written); frees ride the
     # next allocation, which they must precede so a reused page stays live.
@@ -676,4 +786,35 @@ def test_restart_quarantines_the_killed_writers_live_pages_until_the_grace(
     session.sync()
     assert 7 in free() and 5 not in free()
     _end(restarted, restarted_thread)
+    store.close()
+
+
+def test_waiting_standby_fails_when_the_writer_dies_mid_deposit():
+    # A writer crashing before its pool is complete (e.g. during CUDA graph
+    # capture) must not leave standbys waiting for a pool that never comes.
+    store = kv_restore.KvRestoreStore()
+    standby, standby_thread = _attach(store, "standby", wait_s=30)
+    writer, writer_thread = _attach(store, "writer")
+    assert recv_msg(writer) == {"status": "fresh"}
+    _deposit(writer, b"partial")
+    _end(writer, writer_thread)
+    assert recv_msg(standby) == {"status": "writer_failed"}
+    _end(standby, standby_thread)
+    store.close()
+
+
+def test_standby_attaching_after_a_failed_writer_fails_until_a_new_writer():
+    store = kv_restore.KvRestoreStore()
+    writer, writer_thread = _attach(store, "writer")
+    assert recv_msg(writer) == {"status": "fresh"}
+    _end(writer, writer_thread)
+    standby, standby_thread = _attach(store, "standby", wait_s=30)
+    assert recv_msg(standby) == {"status": "writer_failed"}
+    _end(standby, standby_thread)
+    writer, writer_thread = _attach(store, "writer")
+    assert recv_msg(writer) == {"status": "fresh"}
+    standby, standby_thread = _attach(store, "standby", wait_s=0.2)
+    assert recv_msg(standby) == {"status": "timeout"}
+    _end(standby, standby_thread)
+    _end(writer, writer_thread)
     store.close()
