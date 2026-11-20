@@ -31,6 +31,16 @@ exit() while its kernels may still store into the pool. So a restarted writer
 adopts only committed pages and quarantines the rest: it claims the pages the
 previous writers had allocated (``live``) out of its allocator until a grace
 period after the last disconnect.
+
+Operators use two one-shot requests on their own connections, no session:
+
+    client -> {"type": "kv_status"}  daemon -> {"status": "ok", <summary>}
+    client -> {"type": "kv_drop", "force": bool}
+              daemon -> {"status": "ok"} / {"status": "busy"}
+
+``kv_drop`` frees the retained pool and directory; ``busy`` while an engine
+holds the lease, unless ``force``, which cuts that engine's session first.
+``python -m sglang.srt.weight_cache.status`` sends them.
 """
 
 from __future__ import annotations
@@ -218,6 +228,48 @@ class KvRestoreStore:
         pool.fds = []
         pool.directory = {}
 
+    def status(self) -> Dict[str, Any]:
+        """A summary of the retained pool, for the status CLI."""
+        with self._cond:
+            pool = self._pool
+            if pool is None:
+                return {"retained": False}
+            return {
+                "retained": True,
+                "complete": pool.complete,
+                "buffers": len(pool.fds),
+                "bytes": sum(desc[2] for desc in pool.descs),
+                "token_capacity": pool.token_capacity,
+                "cached_pages": len(pool.directory),
+                "server_attached": pool.writer is not None,
+            }
+
+    def drop(self, force: bool = False) -> str:
+        """Free the retained pool and directory.
+
+        Returns ``"busy"`` (and drops nothing) while a server holds the writer
+        lease, unless ``force``: then that server's session is cut first.
+        Dropping closes the daemon's fds; the GPU memory is released once no
+        process maps it any more, i.e. at once when no server is running.
+        """
+        with self._cond:
+            pool = self._pool
+            if pool is None:
+                return "ok"
+            writer = pool.writer
+            if writer is not None:
+                if not force:
+                    return "busy"
+                pool.writer = None
+                try:
+                    writer.conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            self._close_pool(pool)
+            self._pool = None
+            logger.info("[KvRestore] dropped the retained KV pool")
+            return "ok"
+
     def close(self) -> None:
         with self._cond:
             if self._pool is not None:
@@ -346,7 +398,8 @@ class KvRestoreSession:
             ):
                 raise RuntimeError(
                     f"[KvRestore] KV layout differs from the daemon's pool at "
-                    f"buffer {index}: {desc}; restart the daemon or drop "
+                    f"buffer {index}: {desc}; free the daemon's pool with "
+                    f"`python -m sglang.srt.weight_cache.status --kv-drop` or drop "
                     f"--weight-cache-kv-restore"
                 )
             fd = self._restore_fds[index]
