@@ -2570,6 +2570,10 @@ class ResumeMemoryOccupationReqOutput(BaseReq, kw_only=True):
     pass
 
 
+class KvRestoreSyncReqInput(BaseReq, kw_only=True):
+    """Internal: every TP rank advances the KV restore quarantine in the same step."""
+
+
 class BeginWeightUpdateReqInput(BaseReq, kw_only=True):
     """Open a weight-update session: restore in-place-packed weights so new ones can load."""
 
