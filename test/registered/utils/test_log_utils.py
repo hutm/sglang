@@ -76,6 +76,36 @@ class TestLogUtils(unittest.TestCase):
             self.assertEqual(file_data["event"], "multi.event")
             self.assertEqual(stdout_data["x"], file_data["x"])
 
+    def test_configure_logger_with_logging_config_in_a_bare_process(self):
+        # A process that imports nothing else that loads logging.config (the
+        # detokenizer) must still be able to apply SGLANG_LOGGING_CONFIG_PATH.
+        code = (
+            "import logging\n"
+            "from types import SimpleNamespace\n"
+            "from sglang.srt.utils.log_utils import configure_logger\n"
+            "configure_logger(SimpleNamespace(log_level='info'))\n"
+            "assert logging.getLogger('sglang_test_cfg').level == logging.WARNING\n"
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "logging.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "disable_existing_loggers": False,
+                        "loggers": {"sglang_test_cfg": {"level": "WARNING"}},
+                    }
+                )
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", code],
+                env={**os.environ, "SGLANG_LOGGING_CONFIG_PATH": str(path)},
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 class TestConfigureLoggerFromConfigPath(unittest.TestCase):
     def test_config_path_applies_without_other_logging_config_importers(self):
