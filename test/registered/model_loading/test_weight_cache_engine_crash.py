@@ -38,6 +38,9 @@ PROMPTS = [
 IN_FLIGHT = "Write a very long story about a lighthouse keeper and the sea. " * 20
 PARAMS = {"temperature": 0, "max_new_tokens": 24}
 CLIENT_ARGS = ["--weight-cache-mode", "client", "--weight-cache-kv-restore"]
+# Without deterministic inference a radix-cache hit alone can flip a greedy
+# token against a cold prefill (extend vs prefill numerics), restore or not.
+DETERMINISTIC_ARGS = ["--enable-deterministic-inference", "--attention-backend", "fa4"]
 
 
 def _free_port() -> int:
@@ -171,6 +174,8 @@ class _EngineCrashMixin:
                 f"tcp://127.0.0.1:{_free_port()}",
                 "--weight-cache-transport",
                 "vmm_fd",
+                # The daemon serves only engines that resolve the same kernels.
+                *DETERMINISTIC_ARGS,
             ],
             stdout=cls.daemon_log,
             stderr=subprocess.STDOUT,
@@ -203,7 +208,7 @@ class _EngineCrashMixin:
         cls.log_dir.cleanup()
 
     def _server(self, name, client=True, env=None):
-        args = ["--mem-fraction-static", self.MEM_FRACTION]
+        args = ["--mem-fraction-static", self.MEM_FRACTION, *DETERMINISTIC_ARGS]
         if client:
             args += CLIENT_ARGS
         return _Server(
@@ -352,7 +357,18 @@ class TestEngineCrashDense(_EngineCrashMixin, CustomTestCase):
         def start(name, *extra):
             return _Server(
                 self.MODEL,
-                ["--mem-fraction-static", self.MEM_FRACTION, *CLIENT_ARGS, *extra],
+                [
+                    "--mem-fraction-static",
+                    self.MEM_FRACTION,
+                    # Deterministic like the daemon (the same kernels), with an
+                    # attention backend that keeps the requested page size (fa4
+                    # forces 128).
+                    "--enable-deterministic-inference",
+                    "--attention-backend",
+                    "triton",
+                    *CLIENT_ARGS,
+                    *extra,
+                ],
                 {},
                 self.log_dir.name,
                 name,
