@@ -48,10 +48,36 @@ The first server on a fresh daemon allocates its KV cache as shareable GPU memor
 
 - The Python radix-cache tree core is required. With KV restore on, the server selects it automatically and does not use the Rust tree core.
 - Not supported together with HiCache (hierarchical cache), `--enable-memory-saver` or KV cache sharding. The server logs a warning and runs without KV restore.
-- Tested end to end on a single GPU (TP 1). Data-parallel attention (`--attn-dp-size` above 1) and pipeline parallelism (`--pp-size` above 1) are not supported: the server refuses them at startup.
+- Tested end to end on a single GPU (TP 1), with and without a warm standby. Data-parallel attention (`--attn-dp-size` above 1) and pipeline parallelism (`--pp-size` above 1) are not supported: the server refuses them at startup.
 - Not supported with speculative decoding when the weight cache is on (see `--weight-cache-mode`).
-- One server holds the KV pool at a time. A second server on the same daemon starts without KV restore and logs `another engine holds the KV pool`.
+- One server writes to the KV pool at a time. A second server on the same daemon starts without KV restore and logs `another engine holds the KV pool`, unless it is a warm standby (see above).
 - The daemon keeps one pool, valid for one weight configuration and one KV layout: the model, parallelism, quantization, the page size (`--page-size`), `--kv-cache-dtype` and the indexer KV dtype must match. A server started with a different configuration does not adopt anything: the daemon drops the old pool and the server starts with an empty cache. If the weights and those settings match but a KV buffer does not fit the retained one (a different attention layout, for example), the server drops the pool and starts fresh when the first buffer differs, and otherwise stops with an error asking you to restart it; the pool is gone either way and the next start is fresh. A larger `--mem-fraction-static` cannot grow the pool: the restarted server keeps the retained token capacity, and a smaller one uses the leading part of it.
+
+## Warm standby and promotion
+
+A restart still pays for process start-up, imports and CUDA graph capture. To remove that from a failover, run a warm standby next to the active server on the same GPU and promote it when the active one fails. SGLang provides the memory side; detecting the failure and replaying requests are up to your orchestrator.
+
+Start the standby like the active server, with `--weight-cache-kv-restore-role standby`:
+
+```bash
+python -m sglang.launch_server \
+  --model-path MODEL_PATH \
+  --weight-cache-mode client \
+  --weight-cache-kv-restore \
+  --weight-cache-kv-restore-role standby
+```
+
+The standby maps the daemon's weights and the active server's KV buffers without copying them, and waits for the active server to register them if it starts first. It never writes to the pool: its allocator holds every page until it is promoted. If the active server exits before its pool is complete, the standby fails to start instead of waiting.
+
+To promote it, call `kv_restore_promote` on its engine (Python `Engine` API):
+
+```python
+adopted_pages = engine.kv_restore_promote(timeout_s=10, quarantine_grace_s=2.0)
+```
+
+Promotion does not wait for the old server to exit, because it may be frozen rather than dead. The daemon revokes the old server's lease at once and the standby adopts its committed radix cache. The old server's later commits are ignored, and any page it may still write (pages it allocates or evicts after the revocation) is kept out of reuse until its session ended plus `quarantine_grace_s`. `kv_restore_release_quarantine()` ends the quarantine early when you know the old server is gone. `kv_restore_promote` returns the number of adopted pages and can be called again safely.
+
+A standby always runs the NCCL pre-warm at start-up, with or without `--pre-warm-nccl`, because it cannot serve a warm-up request and its first request is a failover's.
 
 ## Failure modes
 
@@ -59,7 +85,8 @@ The first server on a fresh daemon allocates its KV cache as shareable GPU memor
 | --- | --- |
 | The daemon is not reachable when the server starts | The server logs `daemon unavailable, KV restore off` and runs without KV restore. |
 | Another server holds the pool | The new server logs a warning and runs without KV restore. |
-| The server dies while registering its KV buffers | The daemon discards the incomplete pool. The next server starts fresh. |
+| The server dies while registering its KV buffers | The daemon discards the incomplete pool. The next server starts fresh; a waiting standby fails with `writer_failed`. |
+| `kv_restore_promote` after the pool was dropped | The call raises (`pool_gone`): the pool the standby mapped is gone. Start a new server. |
 | The daemon exits while a server runs | With `--weight-cache-transport vmm_fd` the server keeps serving; its KV cache is no longer retained. |
 | The KV layout differs from the retained pool | The pool is dropped and nothing of it is adopted. The server starts fresh, or stops with a message naming the buffer if it had already mapped part of the pool (restart it). A standby refuses to start instead of dropping the writer's pool. |
 
@@ -74,10 +101,11 @@ python -m sglang.srt.weight_cache.status --gpu-id 0 --kv-status
 # Free it. Refused while a server is attached.
 python -m sglang.srt.weight_cache.status --gpu-id 0 --kv-drop
 
-# Free it even if a server is attached: the server's KV session is cut.
+# Free it even if a server is attached: its KV session is cut, and a fenced
+# writer that is still connected is cut too.
 python -m sglang.srt.weight_cache.status --gpu-id 0 --kv-drop --force
 ```
 
-`--kv-drop` closes the daemon's references to the KV buffers and forgets the page directory. When no server is running, the GPU memory is released as soon as the command returns; with `--force`, a running server keeps its own mapping until it exits. The next server starts with an empty cache (`cached_tokens` is 0). Use `--socket PATH` instead of `--gpu-id` to address a daemon by its socket path (`--weight-cache-socket`).
+`--kv-drop` closes the daemon's references to the KV buffers and forgets the page directory. When no server is running, the GPU memory is released as soon as the command returns; with `--force`, a running server (and a standby) keeps its own mapping until it exits. The next server starts with an empty cache (`cached_tokens` is 0). Use `--socket PATH` instead of `--gpu-id` to address a daemon by its socket path (`--weight-cache-socket`).
 
 Exit codes of the status command: 0 on success, 1 when `--kv-drop` is refused because a server is attached, 2 when the daemon cannot be reached or replies unexpectedly.
