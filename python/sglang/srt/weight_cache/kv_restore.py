@@ -467,15 +467,31 @@ def _view(base: int, shape, dtype: torch.dtype, device_id: int) -> torch.Tensor:
 
 
 class KvRestoreSession:
-    """Engine side: one per scheduler process, bound to its GPU's daemon."""
+    """Engine side: one per scheduler process, bound to its GPU's daemon.
 
-    def __init__(self, socket_path: str, key: Dict[str, Any], page_size: int):
+    ``role`` is "writer" (restore or deposit, then stream the directory) or
+    "standby" (map the pool only, hold every page, wait for ``promote``).
+    """
+
+    # How long a standby waits for a writer to deposit the pool.
+    STANDBY_ATTACH_WAIT_S = 1800.0
+
+    def __init__(
+        self,
+        socket_path: str,
+        key: Dict[str, Any],
+        page_size: int,
+        role: str = "writer",
+    ):
+        if role not in ("writer", "standby"):
+            raise ValueError(f"unknown KV restore role {role!r}")
         self._socket_path = socket_path
         self._key = dict(key, kv_restore_version=KV_RESTORE_VERSION)
         self._page_size = page_size
+        self._role = role
         self._conn: Optional[socket.socket] = None
         self._send_lock = threading.Lock()
-        self._mode: Optional[str] = None  # "restore" | "fresh" | "off"
+        self._mode: Optional[str] = None  # "restore" | "fresh" | "standby" | "off"
         self._restore_descs: List[BufferDesc] = []
         self._restore_fds: List[int] = []
         self._restore_token_capacity: Optional[int] = None
@@ -485,8 +501,12 @@ class KvRestoreSession:
         self._reservations: List[VmmReservation] = []
         self._tree_cache = None
         self._forward_stream: Optional[torch.cuda.Stream] = None
-        # Quarantine of pages the previous writer may still write: from
-        # adoption until sync() releases it.
+        # Standby: every page, held so nothing writes into the writer's pool.
+        self._held: Optional[torch.Tensor] = None
+        self._promoted_pages: Optional[int] = None
+        # Quarantine of pages a predecessor writer may still write: from
+        # adoption until release, with daemon notes collected by a reader
+        # thread and applied identically on every TP rank by sync().
         self._quarantine = _Quarantine()
 
     @property
@@ -510,26 +530,50 @@ class KvRestoreSession:
 
     def attach(self) -> None:
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        conn.settimeout(60)
+        wait_s = self.STANDBY_ATTACH_WAIT_S
+        conn.settimeout(60 + (wait_s if self._role == "standby" else 0))
         try:
             conn.connect(self._socket_path)
-            send_msg(conn, {"type": "kv_attach", "key": self._key})
+            send_msg(
+                conn,
+                {
+                    "type": "kv_attach",
+                    "key": self._key,
+                    "role": self._role,
+                    "wait_s": wait_s,
+                },
+            )
             reply = recv_msg(conn)
         except OSError as e:
             conn.close()
+            if self._role == "standby":
+                raise RuntimeError(f"[KvRestore] standby cannot reach daemon: {e}")
             logger.warning(f"[KvRestore] daemon unavailable, KV restore off: {e}")
             self._mode = "off"
             return
         status = reply["status"]
+        if status == "writer_failed":
+            conn.close()
+            raise RuntimeError(
+                "[KvRestore] standby attach failed: the writer exited before its "
+                "KV pool was complete; see the writer engine's log for why"
+            )
+        if status in ("mismatch", "timeout"):
+            conn.close()
+            raise RuntimeError(
+                f"[KvRestore] standby attach failed ({status}): no writer pool "
+                f"with this weights/KV layout"
+            )
         if status == "busy":
             conn.close()
             logger.warning("[KvRestore] another engine holds the KV pool; restore off")
             self._mode = "off"
             return
-        if status == "restore":
+        if status in ("restore", "standby"):
             self._restore_token_capacity = reply["token_capacity"]
             self._restore_descs = [tuple(d) for d in reply["buffers"]]
-            self._handover = reply
+            if status == "restore":
+                self._handover = reply
             self._restore_fds = recv_fds(conn, len(self._restore_descs))
         self._mode = status
         self._conn = conn
@@ -547,7 +591,7 @@ class KvRestoreSession:
             device_id = torch.cuda.current_device()
         desc = buffer_desc(shape, dtype, _nbytes(shape, dtype))
         index = len(self._buffers)
-        if self._mode == "restore":
+        if self._mode in ("restore", "standby"):
             if index >= len(self._restore_descs) or not fits_restored(
                 desc, self._restore_descs[index]
             ):
@@ -555,6 +599,12 @@ class KvRestoreSession:
                     f"[KvRestore] KV layout differs from the daemon's pool at "
                     f"buffer {index}: {desc}"
                 )
+                if self._mode == "standby":
+                    # A standby never writes the pool: it can only refuse.
+                    raise RuntimeError(
+                        f"{message}; start the standby with the active "
+                        f"server's configuration"
+                    )
                 self._discard_restore()
                 if index > 0:
                     # Buffers already mapped from the old pool are in use.
@@ -615,8 +665,8 @@ class KvRestoreSession:
         self._mode = "fresh"
 
     def finish(self, tree_cache, forward_stream: Optional[torch.cuda.Stream]) -> None:
-        """Seal the layout, adopt the restored directory and start streaming
-        directory updates from ``tree_cache``."""
+        """Seal the layout; a writer adopts the restored directory and starts
+        streaming updates, a standby takes every page and waits."""
         if self._mode in (None, "off"):
             return
         from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
@@ -636,13 +686,17 @@ class KvRestoreSession:
                 f"[KvRestore] needs the Python TreeCore, got "
                 f"{type(tree_cache.tree_core).__name__}"
             )
-        if self._mode == "restore" and len(self._buffers) != len(self._restore_descs):
+        if self._mode in ("restore", "standby") and len(self._buffers) != len(
+            self._restore_descs
+        ):
             held = len(self._restore_descs)
-            self._discard_restore()
+            dropped = ""
+            if self._mode == "restore":
+                self._discard_restore()
+                dropped = "; the pool was dropped, restart the server"
             raise RuntimeError(
                 f"[KvRestore] the engine allocated {len(self._buffers)} KV buffers "
-                f"but the daemon's pool had {held}; the pool "
-                f"was dropped, restart the server"
+                f"but the daemon's pool has {held}{dropped}"
             )
         self._tree_cache = tree_cache
         self._forward_stream = forward_stream
@@ -656,11 +710,50 @@ class KvRestoreSession:
                 }
             )
         self._conn.settimeout(None)
+        self._warm_up()
+        if self._mode == "standby":
+            self._held = allocator.alloc(allocator.available_size())
+            return
         if self._mode == "restore":
             pages = self._adopt(self._handover, grace_s=_RESTORE_GRACE_S)
             logger.info(f"[KvRestore] adopted {pages} cached pages")
             self._handover = {}
         self._start_streaming()
+
+    def _warm_up(self) -> None:
+        """Run the allocator and radix operations that adoption, withdrawal
+        and the quarantine use once, on two scratch pages under a private
+        namespace, so their CUDA kernels are loaded before a promotion needs
+        them: the first use of each can take seconds (the driver JIT-compiles
+        PTX when the build lacks SASS for the GPU) and would land on the
+        failover path. Leaves the allocator and tree as they were."""
+        tree_cache = self._tree_cache
+        allocator = tree_cache.token_to_kv_pool_allocator
+        ps = self._page_size
+        if allocator.available_size() < 2 * ps:
+            return
+        free = allocator.get_all_free_pages()
+        first, second = int(free[0]), int(free[1])
+        entries = [
+            (first, NO_PARENT_PAGE, tuple(range(ps)), _WARM_UP_KEY, None),
+            (second, first, tuple(range(ps, 2 * ps)), _WARM_UP_KEY, None),
+        ]
+        events = tree_cache.tree_core.kv_events
+        events_enabled, events.enabled = events.enabled, False
+        try:
+            import_directory(tree_cache, entries, ps)
+            tree_cache.evict_pages({first, second})
+            indices = allocator.alloc_pages(torch.tensor([second], dtype=torch.int64))
+            allocator.withheld_pages = torch.tensor(
+                [second], dtype=torch.int64, device=allocator.device
+            )
+            allocator.free(indices)  # diverted to withheld_freed
+            allocator.withheld_pages = None
+            for ids in allocator.withheld_freed:
+                allocator.free_page_ids(ids)
+            allocator.withheld_freed = []
+        finally:
+            events.enabled = events_enabled
 
     def _start_streaming(self) -> None:
         tree_cache = self._tree_cache
@@ -672,6 +765,42 @@ class KvRestoreSession:
         tree_cache.token_to_kv_pool_allocator.page_listener = LivePageListener(
             send=self._send
         )
+
+    def promote(self, timeout_s: float, grace_s: float) -> Tuple[int, int]:
+        """Become the writer at once: the daemon fences the old writer (which
+        may be frozen, not dead), this engine adopts the committed directory and
+        quarantines the old writer's uncommitted pages. Returns (adopted pages,
+        quarantined pages). ``timeout_s`` bounds the daemon exchange only.
+        Idempotent; collective over the TP group."""
+        if self._mode != "standby":
+            if self._promoted_pages is None:
+                raise RuntimeError(f"[KvRestore] not a standby (mode {self._mode})")
+            return self._promoted_pages, self._quarantine.page_count()
+        t0 = time.perf_counter()
+        self._conn.settimeout(timeout_s)
+        try:
+            self._send({"type": "kv_promote"})
+            reply = recv_msg(self._conn)
+        except OSError as e:
+            reply = {"status": f"error: {e}"}
+        t1 = time.perf_counter()
+        if not _all_ranks(reply["status"] == "promoted"):
+            raise RuntimeError(f"[KvRestore] promotion failed: {reply['status']}")
+        t2 = time.perf_counter()
+        self._conn.settimeout(None)
+        allocator = self._tree_cache.token_to_kv_pool_allocator
+        allocator.free(self._held)
+        self._held = None
+        self._mode = "restore"
+        self._promoted_pages = self._adopt(reply, grace_s=grace_s)
+        self._start_streaming()
+        t3 = time.perf_counter()
+        logger.info(
+            f"[KvRestore] promoted in {(t3 - t0) * 1e3:.1f} ms: daemon "
+            f"{(t1 - t0) * 1e3:.1f}, rank agreement {(t2 - t1) * 1e3:.1f}, "
+            f"adopt {(t3 - t2) * 1e3:.1f}"
+        )
+        return self._promoted_pages, self._quarantine.page_count()
 
     def _adopt(self, handover: Dict[str, Any], *, grace_s: float) -> int:
         """Import the agreed directory and start the quarantine of the
@@ -691,31 +820,74 @@ class KvRestoreSession:
         gone = handover["writer_gone_s"]
         q = self._quarantine
         q.active = True
-        # Seconds of grace still to run, the longest over the TP ranks.
+        # Seconds of grace still to run once every rank's predecessor is gone.
         q.remaining_s = _max_across_tp(
             grace_s if gone is None else max(0.0, grace_s - gone)
         )
-        q.deadline = time.monotonic() + q.remaining_s
+        q.old_gone = not handover["old_writer_alive"]
+        if not q.old_gone:
+            threading.Thread(
+                target=self._read_notes, name="kv-restore-notes", daemon=True
+            ).start()
         self._withdraw(set(live))
         t3 = time.perf_counter()
+        self._sync_state(all_gone=_all_ranks(q.old_gone))
         logger.info(
             f"[KvRestore] adopted {adopted_tokens // self._page_size} pages; "
-            f"quarantined {q.page_count()} "
+            f"quarantined {q.page_count()}; predecessor "
+            f"{'gone' if q.old_gone else 'still connected (fenced)'} "
             f"(gpu wait {(t0 - tw) * 1e3:.1f} ms, agree {(t1 - t0) * 1e3:.1f} ms, "
             f"import {(t2 - t1) * 1e3:.1f} ms, "
-            f"quarantine {(t3 - t2) * 1e3:.1f} ms)"
+            f"quarantine {(t3 - t2) * 1e3:.1f} ms, "
+            f"final agreement {(time.perf_counter() - t3) * 1e3:.1f} ms)"
         )
         return adopted_tokens // self._page_size
 
-    def _withdraw(self, pages: Set[int]) -> None:
-        """Claim ``pages`` out of the allocator, so nothing reuses them while
-        the previous writer may still write them."""
+    def _read_notes(self) -> None:
+        """Collect the daemon's notes about fenced predecessors."""
         q = self._quarantine
+        try:
+            while True:
+                msg = recv_msg(self._conn)
+                with q.lock:
+                    if msg["type"] == "kv_quarantine":
+                        q.pending.update(msg["pages"])
+                    elif msg["type"] == "kv_old_writer_gone":
+                        q.pending_gone = True
+                        return
+        except (OSError, ConnectionError) as e:
+            logger.warning(f"[KvRestore] daemon notes stopped: {e}")
+
+    def _withdraw(self, pages: Set[int]) -> None:
+        """Keep ``pages`` out of reuse: claim free ones, evict cached ones from
+        the radix tree, and withhold those a running request holds until it
+        frees them."""
+        q = self._quarantine
+        num_pages = self._tree_cache.token_to_kv_pool_allocator.size // self._page_size
+        pages = {p for p in pages if 0 < p <= num_pages} - q.pages
+        if not pages:
+            return
         allocator = self._tree_cache.token_to_kv_pool_allocator
-        pages = {p for p in pages if 0 < p <= allocator.size // self._page_size}
-        pages -= q.pages
-        if pages:
-            self._quarantine_claim(torch.tensor(sorted(pages), dtype=torch.int64))
+        free = set(allocator.get_all_free_pages().tolist())
+        in_use = pages - free
+        held = set()
+        if in_use:
+            held = self._tree_cache.evict_pages(in_use)
+            free = set(allocator.get_all_free_pages().tolist())
+        claim = sorted(p for p in pages if p in free)
+        if claim:
+            self._quarantine_claim(torch.tensor(claim, dtype=torch.int64))
+        held |= pages - set(claim) - in_use  # neither free nor in the tree
+        held |= in_use - free
+        if held:
+            q.withheld |= held
+            allocator.withheld_pages = torch.tensor(
+                sorted(q.withheld), dtype=torch.int64, device=allocator.device
+            )
+            logger.warning(
+                f"[KvRestore] {len(held)} pages a predecessor may still write are "
+                f"held by running requests; they stay out of reuse once freed"
+            )
 
     def _quarantine_claim(self, page_ids: torch.Tensor) -> None:
         allocator = self._tree_cache.token_to_kv_pool_allocator
@@ -728,23 +900,75 @@ class KvRestoreSession:
             raise RuntimeError(f"[KvRestore] cannot quarantine pages {page_ids}")
         self._quarantine.add(page_ids.tolist(), indices)
 
+    def _sync_state(self, *, all_gone: bool) -> None:
+        q = self._quarantine
+        if all_gone and q.deadline is None:
+            q.deadline = time.monotonic() + q.remaining_s
+
     def sync(self) -> None:
-        """Release the quarantine on every TP rank in the same step, once
-        rank 0's grace has passed."""
+        """Apply the daemon's notes on every TP rank in the same step and
+        release the quarantine when rank 0's grace has passed."""
         q = self._quarantine
         if not q.active:
             return
+        allocator = self._tree_cache.token_to_kv_pool_allocator
+        with q.lock:
+            pending, q.pending = q.pending, set()
+            if q.pending_gone:
+                q.old_gone = True
+        freed = set()
+        for ids in allocator.withheld_freed:
+            freed.update(ids.tolist())
+        allocator.withheld_freed = []
         due = q.deadline is not None and time.monotonic() >= q.deadline
-        if _gather_tp(due)[0]:
+        mine = (sorted(pending), q.old_gone, due, sorted(freed))
+        gathered = _gather_tp(mine)
+        union = set().union(*(set(g[0]) for g in gathered))
+        if union:
+            self._withdraw(union)
+        # Withheld pages freed by their requests are already off the free list.
+        withheld_freed = set().union(*(set(g[3]) for g in gathered)) & q.withheld
+        if withheld_freed:
+            q.withheld -= withheld_freed
+            self._refresh_withheld()
+            pages = torch.tensor(sorted(withheld_freed), dtype=torch.int64)
+            offsets = torch.arange(self._page_size, dtype=torch.int64)
+            q.add(
+                pages.tolist(),
+                (pages[:, None] * self._page_size + offsets)
+                .reshape(-1)
+                .to(allocator.device),
+            )
+        self._sync_state(all_gone=all(g[1] for g in gathered))
+        if gathered[0][2]:
             self.release_quarantine()
+
+    def _refresh_withheld(self) -> None:
+        allocator = self._tree_cache.token_to_kv_pool_allocator
+        allocator.withheld_pages = (
+            torch.tensor(
+                sorted(self._quarantine.withheld),
+                dtype=torch.int64,
+                device=allocator.device,
+            )
+            if self._quarantine.withheld
+            else None
+        )
 
     @property
     def held_tokens(self) -> int:
-        return self._quarantine.page_count() * self._page_size
+        held = 0 if self._held is None else self._held.numel()
+        freed = 0
+        if self._tree_cache is not None:
+            allocator = self._tree_cache.token_to_kv_pool_allocator
+            freed = sum(ids.numel() for ids in allocator.withheld_freed)
+            freed *= self._page_size
+        return held + self._quarantine.page_count() * self._page_size + freed
 
     def release_quarantine(self) -> int:
-        """End the quarantine: return its pages to the allocator; returns the
-        number of pages released."""
+        """End the quarantine: return its pages to the allocator and stop
+        withholding; returns the number of pages released. Later notes about
+        fenced predecessors are ignored."""
         q = self._quarantine
         if not q.active:
             return 0
@@ -753,6 +977,10 @@ class KvRestoreSession:
         for indices in q.indices:
             allocator.free(indices)
         q.reset()
+        allocator.withheld_pages = None
+        for ids in allocator.withheld_freed:
+            allocator.free_page_ids(ids)
+        allocator.withheld_freed = []
         logger.info(f"[KvRestore] released {count} quarantined pages")
         return count
 
@@ -768,12 +996,17 @@ class KvRestoreSession:
 
 class _Quarantine:
     def __init__(self) -> None:
+        self.lock = threading.Lock()
         self.reset()
 
     def reset(self) -> None:
         self.active = False
         self.pages: Set[int] = set()
         self.indices: List[torch.Tensor] = []
+        self.withheld: Set[int] = set()
+        self.pending: Set[int] = set()
+        self.pending_gone = False
+        self.old_gone = True
         self.remaining_s = 0.0
         self.deadline: Optional[float] = None
         self.last_sync = 0.0
@@ -787,8 +1020,12 @@ class _Quarantine:
 
 
 # How often the request-pulling rank schedules a quarantine sync; arbitrary,
-# bounds how long an expired quarantine stays unreleased.
+# bounds how long a predecessor's late eviction stays reusable.
 _SYNC_INTERVAL_S = 0.1
+
+
+# Radix namespace of the warm-up pages; no request uses it.
+_WARM_UP_KEY = "__sglang_kv_restore_warm_up__"
 
 # A restarted writer cannot tell how long its predecessor's GPU work may
 # still run; arbitrary.
@@ -809,6 +1046,13 @@ def _gather_tp(obj):
     out = [None] * group.world_size
     torch.distributed.all_gather_object(out, obj, group=group.cpu_group)
     return out
+
+
+def _all_ranks(flag: bool) -> bool:
+    from sglang.srt.utils.cuda_vmm_utils import all_ranks_ok
+
+    group = _tp_group()
+    return flag if group is None else all_ranks_ok(group.cpu_group, flag)
 
 
 def _max_across_tp(value: float) -> float:
@@ -1097,6 +1341,7 @@ def maybe_start_session(*, socket_path: str, cache_config: Dict[str, Any]) -> in
     from sglang.srt.runtime_context import (
         get_exec,
         get_memory,
+        get_model,
         get_parallel,
         get_schedule,
     )
@@ -1122,6 +1367,7 @@ def maybe_start_session(*, socket_path: str, cache_config: Dict[str, Any]) -> in
         socket_path,
         dict(cache_config, kv_layout=kv_layout_key()),
         page_size=get_schedule().page_size,
+        role=get_model().weight_cache_kv_restore_role,
     )
     _session.attach()
     return _session.restored_bytes
