@@ -764,7 +764,7 @@ def test_promotion_quarantines_a_fenced_writers_pages_until_it_is_gone(monkeypat
         },
     )
     assert session.promote(timeout_s=5, grace_s=2.0) == (2, 2)
-    assert recv_msg(daemon) == {"type": "kv_promote"}
+    assert recv_msg(daemon) == {"type": "kv_promote", "seq": 1}
     assert allocator.available_size() == (16 - 4) * PAGE
     assert _match_len(cache, 3, 4) == 2 * PAGE
     assert session.promote(timeout_s=5, grace_s=2.0) == (2, 2)  # idempotent
@@ -956,3 +956,53 @@ def test_standby_attaching_after_a_failed_writer_fails_until_a_new_writer():
     _end(standby, standby_thread)
     _end(writer, writer_thread)
     store.close()
+
+
+def test_promotion_can_be_retried_after_one_rank_failed(monkeypatch):
+    # TP ranks promote through their own daemons. When another rank's exchange
+    # fails, this rank's daemon has already switched the lease; the retry must
+    # be answered again (it used to kill the session with an unknown message).
+    monkeypatch.setattr(kv_restore, "_tp_group", lambda: None)
+    store = kv_restore.KvRestoreStore()
+    writer, writer_thread = _writer_with_pool(store)
+    page = (3, -1, tuple(_tokens(3)), None, None)
+    send_msg(writer, {"type": "kv_commit", "pages": [page]})
+    standby, standby_thread = _attach(store, "standby", wait_s=10)
+    assert recv_msg(standby)["status"] == "standby"
+    recv_fds(standby, 1)
+
+    allocator = _paged()
+    cache = _cache(allocator)
+    session = _standby_session(cache)
+    session._conn = standby
+    agreements = [False]  # the first agreement fails: another rank failed
+    monkeypatch.setattr(
+        kv_restore, "_all_ranks", lambda flag: agreements.pop(0) if agreements else flag
+    )
+    with pytest.raises(RuntimeError, match="retry"):
+        session.promote(timeout_s=5, grace_s=0.5)
+    assert session.mode == "standby" and allocator.available_size() == 0
+    assert session.promote(timeout_s=5, grace_s=0.5)[0] == 1
+    assert session.mode == "restore"
+    assert _match_len(cache, 3) == PAGE
+    assert standby_thread.is_alive()  # the daemon session survived the retry
+    _end(writer, writer_thread)
+    _end(standby, standby_thread)
+    store.close()
+
+
+def test_stale_promotion_answers_are_skipped(monkeypatch):
+    # A rank that timed out waiting for its answer retries; the late answer to
+    # the first attempt must not be taken for the second one's.
+    monkeypatch.setattr(kv_restore, "_tp_group", lambda: None)
+    allocator = _paged()
+    session = _standby_session(_cache(allocator))
+    engine, daemon = socket.socketpair()
+    session._conn = engine
+    send_msg(daemon, {"status": "promoted", "seq": 1, "directory": [], "live": [3]})
+    send_msg(daemon, {"status": "fenced", "seq": 2})
+    session._promote_seq = 1  # the attempt whose answer is late
+    with pytest.raises(RuntimeError, match="fenced"):
+        session.promote(timeout_s=5, grace_s=0.5)
+    engine.close()
+    daemon.close()
