@@ -45,6 +45,16 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import msgspec
 import torch
 
+from sglang.srt.utils.cuda_vmm_utils import (
+    VmmReservation,
+    _get_cuda_driver,
+    align_up,
+    check_drv,
+    get_allocation_granularity,
+    import_and_map_alloc,
+    make_device_allocation_prop,
+    tensor_from_pointer,
+)
 from sglang.srt.weight_cache.protocol import recv_msg, send_msg
 from sglang.srt.weight_cache.transport import recv_fds, send_fds
 
@@ -215,3 +225,248 @@ class KvRestoreStore:
 
 
 # ===== Engine side =====
+
+
+def fits_restored(wanted: BufferDesc, restored: BufferDesc) -> bool:
+    """Whether a KV buffer ``wanted`` can be the leading part of ``restored``
+    along one dimension: the token or page rows (the first dimension, or the
+    second when K and V share one allocation)."""
+    (shape, dtype, _), (rshape, rdtype, _) = wanted, restored
+    if dtype != rdtype or len(shape) != len(rshape):
+        return False
+    differ = [i for i, (n, r) in enumerate(zip(shape, rshape)) if n != r]
+    return not differ or (len(differ) == 1 and shape[differ[0]] < rshape[differ[0]])
+
+
+def _nbytes(shape, dtype: torch.dtype) -> int:
+    n = 1
+    for s in shape:
+        n *= int(s)
+    return n * torch.empty((), dtype=dtype).element_size()
+
+
+def _posix_fd_allocation(nbytes: int, device_id: int):
+    """(allocation prop, granule-aligned size) of a KV buffer shared by POSIX fd."""
+    drv = _get_cuda_driver()
+    posix_fd = drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    prop = make_device_allocation_prop(device_id, handle_types=int(posix_fd))
+    return prop, align_up(max(nbytes, 1), get_allocation_granularity(prop))
+
+
+def _view(base: int, shape, dtype: torch.dtype, device_id: int) -> torch.Tensor:
+    flat = tensor_from_pointer(base, _nbytes(shape, dtype), device_id=device_id)
+    return flat.view(dtype).view(shape)
+
+
+class KvRestoreSession:
+    """Engine side: one per scheduler process, bound to its GPU's daemon."""
+
+    def __init__(self, socket_path: str, key: Dict[str, Any], page_size: int):
+        self._socket_path = socket_path
+        self._key = dict(key, kv_restore_version=KV_RESTORE_VERSION)
+        self._page_size = page_size
+        self._conn: Optional[socket.socket] = None
+        self._send_lock = threading.Lock()
+        self._mode: Optional[str] = None  # "restore" | "fresh" | "off"
+        self._restore_descs: List[BufferDesc] = []
+        self._restore_fds: List[int] = []
+        self._restore_token_capacity: Optional[int] = None
+        self._handover: Dict[str, Any] = {}
+        # Base address of each KV buffer; mapped for the life of the process.
+        self._buffers: List[int] = []
+        self._reservations: List[VmmReservation] = []
+        self._tree_cache = None
+        self._forward_stream: Optional[torch.cuda.Stream] = None
+
+    @property
+    def mode(self) -> Optional[str]:
+        return self._mode
+
+    @property
+    def restored_bytes(self) -> int:
+        """KV bytes of the daemon's pool this engine maps instead of allocating."""
+        return sum(desc[2] for desc in self._restore_descs)
+
+    @property
+    def restored_token_capacity(self) -> Optional[int]:
+        """The mapped pool's token capacity; the engine must size its pool to it."""
+        return self._restore_token_capacity
+
+    def _send(self, msg: Dict[str, Any]) -> None:
+        # The scheduler thread and the commit flusher share the connection.
+        with self._send_lock:
+            send_msg(self._conn, msg)
+
+    def attach(self) -> None:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(60)
+        try:
+            conn.connect(self._socket_path)
+            send_msg(conn, {"type": "kv_attach", "key": self._key})
+            reply = recv_msg(conn)
+        except OSError as e:
+            conn.close()
+            logger.warning(f"[KvRestore] daemon unavailable, KV restore off: {e}")
+            self._mode = "off"
+            return
+        status = reply["status"]
+        if status == "busy":
+            conn.close()
+            logger.warning("[KvRestore] another engine holds the KV pool; restore off")
+            self._mode = "off"
+            return
+        if status == "restore":
+            self._restore_token_capacity = reply["token_capacity"]
+            self._restore_descs = [tuple(d) for d in reply["buffers"]]
+            self._handover = reply
+            self._restore_fds = recv_fds(conn, len(self._restore_descs))
+        self._mode = status
+        self._conn = conn
+        logger.info(
+            f"[KvRestore] attached ({status}): {len(self._restore_descs)} buffers, "
+            f"{len(reply.get('directory', ()))} cached pages"
+        )
+
+    def allocate(self, shape, dtype: torch.dtype, device) -> torch.Tensor:
+        """Allocate the next KV buffer: the mapped one, or a new shared one."""
+        if self._mode == "off":
+            return torch.zeros(shape, dtype=dtype, device=device)
+        device_id = torch.device(device).index
+        if device_id is None:
+            device_id = torch.cuda.current_device()
+        desc = buffer_desc(shape, dtype, _nbytes(shape, dtype))
+        index = len(self._buffers)
+        if self._mode == "restore":
+            if index >= len(self._restore_descs) or not fits_restored(
+                desc, self._restore_descs[index]
+            ):
+                raise RuntimeError(
+                    f"[KvRestore] KV layout differs from the daemon's pool at "
+                    f"buffer {index}: {desc}; restart the daemon or drop "
+                    f"--weight-cache-kv-restore"
+                )
+            fd = self._restore_fds[index]
+            try:
+                restored_shape, _, restored_nbytes = self._restore_descs[index]
+                _, size = _posix_fd_allocation(restored_nbytes, device_id)
+                base = import_and_map_alloc(
+                    None, fd, size, device_id, use_fabric=False, peer_rank=0
+                )
+            finally:
+                os.close(fd)
+            self._buffers.append(base)
+            # A smaller pool uses the leading rows/pages of the mapped buffer.
+            restored = _view(base, restored_shape, dtype, device_id)
+            return restored[tuple(slice(n) for n in shape)]
+        prop, size = _posix_fd_allocation(desc[2], device_id)
+        reservation = VmmReservation(size, prop, device_id)
+        try:
+            handle = reservation.map(0, size, retain_handle=True)
+        except BaseException:
+            reservation.close()
+            raise
+        self._reservations.append(reservation)
+        self._buffers.append(reservation.base)
+        tensor = _view(reservation.base, shape, dtype, device_id)
+        tensor.zero_()
+        fd = int(
+            check_drv(
+                _get_cuda_driver().cuMemExportToShareableHandle(
+                    handle, prop.requestedHandleTypes, 0
+                ),
+                "cuMemExportToShareableHandle(KV restore)",
+            )
+        )
+        try:
+            self._send({"type": "kv_deposit", "desc": desc})
+            send_fds(self._conn, [fd])
+        finally:
+            os.close(fd)
+        return tensor
+
+    def finish(self, tree_cache, forward_stream: Optional[torch.cuda.Stream]) -> None:
+        """Seal the layout of the KV buffers with the daemon."""
+        if self._mode in (None, "off"):
+            return
+        if self._mode == "restore" and len(self._buffers) != len(self._restore_descs):
+            raise RuntimeError(
+                f"[KvRestore] the engine allocated {len(self._buffers)} KV buffers "
+                f"but the daemon's pool has {len(self._restore_descs)}"
+            )
+        allocator = tree_cache.token_to_kv_pool_allocator
+        if self._mode == "fresh":
+            self._send(
+                {
+                    "type": "kv_layout_done",
+                    "count": len(self._buffers),
+                    "token_capacity": allocator.size,
+                }
+            )
+        self._conn.settimeout(None)
+
+
+# ===== Engine wiring =====
+
+_session: Optional[KvRestoreSession] = None
+
+
+def kv_restore_enabled() -> bool:
+    """``--weight-cache-kv-restore``."""
+    from sglang.srt.runtime_context import get_model
+
+    return get_model().weight_cache_kv_restore
+
+
+def maybe_start_session(*, socket_path: str, cache_config: Dict[str, Any]) -> int:
+    """Called by the weight cache client after it mapped the daemon's weights,
+    before KV sizing. Returns the KV bytes the daemon already holds for this
+    engine, which KV sizing must count as available."""
+    global _session
+    from sglang.srt.runtime_context import (
+        get_exec,
+        get_memory,
+        get_parallel,
+        get_schedule,
+    )
+
+    if not kv_restore_enabled() or _session is not None:
+        # One session per process: a draft model loaded from the same daemon
+        # shares the target's pool, whose KV buffers include the draft's.
+        return 0
+    # HiCache demotes device KV without a device-remove notice before the slots
+    # are freed, a memory saver releases KV under the daemon's feet, and KV
+    # cache sharding allocates KV-region scratch outside the pool's buffers.
+    if (
+        get_memory().enable_hierarchical_cache
+        or get_exec().features.enable_memory_saver
+        or get_parallel().enable_kv_cache_sharding
+    ):
+        logger.warning(
+            "[KvRestore] not supported with hierarchical cache, memory saver or "
+            "KV cache sharding; off"
+        )
+        return 0
+    _session = KvRestoreSession(
+        socket_path,
+        cache_config,
+        page_size=get_schedule().page_size,
+    )
+    _session.attach()
+    return _session.restored_bytes
+
+
+def current_session() -> Optional[KvRestoreSession]:
+    return _session
+
+
+def restored_bytes() -> int:
+    """KV bytes the daemon holds that this engine maps instead of allocating."""
+    return 0 if _session is None else _session.restored_bytes
+
+
+def restored_token_capacity() -> Optional[int]:
+    """Token capacity KV sizing must use so the restored buffers fit exactly."""
+    return None if _session is None else _session.restored_token_capacity
+
+
+# ===== Scheduler control requests =====
