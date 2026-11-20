@@ -208,6 +208,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         out_pages = self.free_pages[:num_pages]
         self.free_pages = self.free_pages[num_pages:]
+        self._notify_allocated(out_pages)
 
         out_indices = (
             out_pages[:, None] * self.page_size
@@ -290,6 +291,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 prefix_lens=prefix_lens_cpu,
             )
 
+        self._notify_allocated(self.free_pages[:num_new_pages])
         self.free_pages = self.free_pages[num_new_pages:]
         return out_indices
 
@@ -362,6 +364,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             assert len(torch.unique(out_indices)) == len(out_indices)
 
         for a in allocators:
+            a._notify_allocated(a.free_pages[:num_new_pages])
             a.free_pages = a.free_pages[num_new_pages:]
         return out_indices
 
@@ -413,6 +416,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         assert len(torch.unique(pages)) == len(pages)
 
     def _release_page_ids(self, *page_ids: torch.Tensor):
+        for ids in page_ids:
+            self._notify_released(ids)
         if self.need_sort:
             self.staged_pages.extend(page_ids)
             self.num_staged_pages += sum(ids.numel() for ids in page_ids)
@@ -448,6 +453,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.num_staged_pages = 0
         self._reuse_guard_event = None
         self._staged_guard_event = None
+        self._notify_cleared()
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         return self._kvcache.get_cpu_copy(
