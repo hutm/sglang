@@ -1,6 +1,6 @@
 """Weight cache client mode with block-FP8 weights whose scales the daemon's
 post-load processing re-lays out (SM100: requantized to DeepGEMM's packed
-UE8M0 int32)."""
+UE8M0 int32), with and without KV restore, over both transports."""
 
 import os
 import subprocess
@@ -23,16 +23,18 @@ from sglang.test.test_utils import (
 register_cuda_ci(est_time=600, stage="extra-b", runner_config="1-gpu-b200")
 
 MODEL = "Qwen/Qwen3-0.6B-FP8"
+# Longer than a few KV pages so a restarted server has full pages to reuse.
 PREFIX = "Read the notes. " + " ".join(
     f"Note {i}: the value of item {i} is {i * 7 % 13}." for i in range(40)
 )
 PROMPTS = [PREFIX + " What is the value of item 5?", PREFIX + " Summarize."]
 PARAMS = {"temperature": 0, "max_new_tokens": 16}
 CLIENT = ("--weight-cache-mode", "client")
+KV_RESTORE = "--weight-cache-kv-restore"
 
 
 def _generate(env, *extra_args):
-    """Greedy outputs of a fresh server."""
+    """Greedy outputs of a fresh server, and the first request's cached tokens."""
     from sglang.srt.utils import kill_process_tree
 
     server = popen_launch_server(
@@ -54,17 +56,17 @@ def _generate(env, *extra_args):
             outs.append(resp.json())
     finally:
         kill_process_tree(server.pid)
-    return [o["text"] for o in outs]
+    return [o["text"] for o in outs], outs[0]["meta_info"]["cached_tokens"]
 
 
-class TestWeightCacheFp8Requant(CustomTestCase):
+class _Fp8RequantMixin:
     transport = "torch_ipc"
 
     @classmethod
     def setUpClass(cls):
         from sglang.srt.weight_cache.protocol import get_ready_path, get_socket_path
 
-        cls.baseline = _generate({})  # disk load, no daemon
+        cls.baseline, _ = _generate({})  # disk load, no daemon
         uuid = str(torch.cuda.get_device_properties(0).uuid)
         cls.paths = [get_ready_path(uuid), get_socket_path(uuid)]
         for path in cls.paths:
@@ -106,7 +108,7 @@ class TestWeightCacheFp8Requant(CustomTestCase):
         cls.log_dir.cleanup()
 
     def test_client_serves_requantized_weights(self):
-        texts = _generate({}, *CLIENT)
+        texts, _ = _generate({}, *CLIENT)
         self.assertEqual(texts, self.baseline)
         self.daemon_log.seek(0)
         log = self.daemon_log.read()
@@ -114,9 +116,20 @@ class TestWeightCacheFp8Requant(CustomTestCase):
         self.assertRegex(log, r"[1-9]\d* re-laid out by post-load processing")
         self.assertNotIn("falling back to disk load", log)
 
+    def test_client_with_kv_restore_restarts_with_its_cache(self):
+        first, _ = _generate({}, *CLIENT, KV_RESTORE)
+        time.sleep(1)  # let the last commits reach the daemon
+        restored, cached = _generate({}, *CLIENT, KV_RESTORE)
+        self.assertEqual(first, self.baseline)
+        self.assertEqual(restored, self.baseline)
+        self.assertGreater(cached, 0)
 
-class TestWeightCacheFp8RequantVmmFd(TestWeightCacheFp8Requant):
-    # vmm_fd drops the daemon's model before packing; annotations must survive.
+
+class TestFp8RequantTorchIpc(_Fp8RequantMixin, CustomTestCase):
+    transport = "torch_ipc"
+
+
+class TestFp8RequantVmmFd(_Fp8RequantMixin, CustomTestCase):
     transport = "vmm_fd"
 
 
