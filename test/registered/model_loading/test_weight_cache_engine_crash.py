@@ -345,6 +345,42 @@ class TestEngineCrashDense(_EngineCrashMixin, CustomTestCase):
     MODEL = "Qwen/Qwen3-0.6B"
     MEM_FRACTION = "0.3"
 
+    def test_a_different_kv_layout_starts_fresh_and_adopts_nothing(self):
+        # The pool's key covers the page size and the KV dtype: a server with
+        # either changed must not map the retained pool or adopt its radix
+        # directory (the page ids would mean other tokens, or other bytes).
+        def start(name, *extra):
+            return _Server(
+                self.MODEL,
+                ["--mem-fraction-static", self.MEM_FRACTION, *CLIENT_ARGS, *extra],
+                {},
+                self.log_dir.name,
+                name,
+            )
+
+        writer = start("layout-writer", "--page-size", "16")
+        try:
+            for prompt in PROMPTS:
+                writer.generate(prompt)
+            time.sleep(1)  # let the last commits reach the daemon
+        finally:
+            writer.kill()
+
+        for name, extra in [
+            ("layout-page-size", ("--page-size", "32")),
+            ("layout-kv-dtype", ("--page-size", "32", "--kv-cache-dtype", "fp8_e4m3")),
+        ]:
+            server = start(name, *extra)
+            try:
+                cached = server.generate(PROMPTS[0])["meta_info"]["cached_tokens"]
+            finally:
+                server.kill()
+            log = server.log()
+            self.assertEqual(cached, 0, name)
+            self.assertNotIn("[KvRestore] adopted", log, name)
+            self.assertIn("[KvRestore] attached (fresh)", log, name)
+            print(f"[{self.MODEL}] {name}: attached fresh, cached {cached} tokens")
+
 
 class TestEngineCrashFp8Moe(_EngineCrashMixin, CustomTestCase):
     # Block-FP8 MoE: on SM100 post-load processing re-lays out scales and sets

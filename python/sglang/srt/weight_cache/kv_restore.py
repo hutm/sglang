@@ -199,6 +199,17 @@ class KvRestoreStore:
                 session.live.clear()
             session.live.difference_update(msg["remove"])
             session.live.update(msg["add"])
+        elif kind == "kv_discard":
+            # The engine found the retained layout unusable: forget it and let
+            # the same session deposit a new one.
+            self._close_pool(pool)
+            pool.descs = []
+            pool.complete = False
+            pool.token_capacity = 0
+            pool.last_writer_live = set()
+            pool.last_writer_eof = None
+            session.inherited = set()
+            logger.info("[KvRestore] the engine discarded the retained KV pool")
         elif kind == "kv_deposit":
             pool.fds.extend(recv_fds(session.conn, 1))
             pool.descs.append(tuple(msg["desc"]))
@@ -396,12 +407,18 @@ class KvRestoreSession:
             if index >= len(self._restore_descs) or not fits_restored(
                 desc, self._restore_descs[index]
             ):
-                raise RuntimeError(
+                message = (
                     f"[KvRestore] KV layout differs from the daemon's pool at "
-                    f"buffer {index}: {desc}; free the daemon's pool with "
-                    f"`python -m sglang.srt.weight_cache.status --kv-drop` or drop "
-                    f"--weight-cache-kv-restore"
+                    f"buffer {index}: {desc}"
                 )
+                self._discard_restore()
+                if index > 0:
+                    # Buffers already mapped from the old pool are in use.
+                    raise RuntimeError(
+                        f"{message}; the pool was dropped, restart the server"
+                    )
+                logger.warning(f"{message}; dropped it, starting with a fresh pool")
+                return self.allocate(shape, dtype, device)
             fd = self._restore_fds[index]
             try:
                 restored_shape, _, restored_nbytes = self._restore_descs[index]
@@ -441,6 +458,18 @@ class KvRestoreSession:
             os.close(fd)
         return tensor
 
+    def _discard_restore(self) -> None:
+        """Give up on the daemon's retained pool: the daemon drops it and this
+        engine continues as a fresh writer. Nothing of it is adopted."""
+        self._send({"type": "kv_discard"})
+        for fd in self._restore_fds:
+            os.close(fd)
+        self._restore_fds = []
+        self._restore_descs = []
+        self._restore_token_capacity = None
+        self._handover = {}
+        self._mode = "fresh"
+
     def finish(self, tree_cache, forward_stream: Optional[torch.cuda.Stream]) -> None:
         """Seal the layout, adopt the restored directory and start streaming
         directory updates from ``tree_cache``."""
@@ -464,9 +493,12 @@ class KvRestoreSession:
                 f"{type(tree_cache.tree_core).__name__}"
             )
         if self._mode == "restore" and len(self._buffers) != len(self._restore_descs):
+            held = len(self._restore_descs)
+            self._discard_restore()
             raise RuntimeError(
                 f"[KvRestore] the engine allocated {len(self._buffers)} KV buffers "
-                f"but the daemon's pool has {len(self._restore_descs)}"
+                f"but the daemon's pool had {held}; the pool "
+                f"was dropped, restart the server"
             )
         self._tree_cache = tree_cache
         self._forward_stream = forward_stream
@@ -899,6 +931,20 @@ def kv_restore_enabled() -> bool:
     return get_model().weight_cache_kv_restore
 
 
+def kv_layout_key() -> Dict[str, Any]:
+    """What besides the weights decides what a KV page's bytes mean: the page
+    size (the directory's page ids map to token slots by it) and the KV cache
+    formats. The buffer shapes are checked when each buffer is allocated."""
+    from sglang.srt.runtime_context import get_model, get_schedule
+
+    model = get_model()
+    return {
+        "page_size": get_schedule().page_size,
+        "kv_cache_dtype": str(model.kv_cache_dtype),
+        "indexer_kv_cache_dtype": str(model.indexer_kv_cache_dtype),
+    }
+
+
 def maybe_start_session(*, socket_path: str, cache_config: Dict[str, Any]) -> int:
     """Called by the weight cache client after it mapped the daemon's weights,
     before KV sizing. Returns the KV bytes the daemon already holds for this
@@ -930,7 +976,7 @@ def maybe_start_session(*, socket_path: str, cache_config: Dict[str, Any]) -> in
         return 0
     _session = KvRestoreSession(
         socket_path,
-        cache_config,
+        dict(cache_config, kv_layout=kv_layout_key()),
         page_size=get_schedule().page_size,
     )
     _session.attach()
