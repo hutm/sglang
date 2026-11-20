@@ -26,6 +26,9 @@ PREFIX = (
     "You are a meticulous assistant. Read the following notes carefully. "
     + " ".join(f"Note {i}: the value of item {i} is {i * 7 % 13}." for i in range(60))
 )
+# Without deterministic inference a radix-cache hit alone can flip a greedy
+# token against a cold prefill (extend vs prefill numerics), restore or not.
+DETERMINISTIC_ARGS = ["--enable-deterministic-inference", "--attention-backend", "fa4"]
 PROMPTS = [PREFIX + " Question: what is the value of item 5?", PREFIX + " Summarize."]
 
 
@@ -83,6 +86,7 @@ class TestWeightCacheKvRestore(CustomTestCase):
                 "client",
                 "--mem-fraction-static",
                 "0.3",
+                *DETERMINISTIC_ARGS,
                 *(["--weight-cache-kv-restore"] if restore else []),
             ],
         )

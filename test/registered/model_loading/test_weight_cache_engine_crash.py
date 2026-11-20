@@ -38,6 +38,9 @@ PROMPTS = [
 IN_FLIGHT = "Write a very long story about a lighthouse keeper and the sea. " * 20
 PARAMS = {"temperature": 0, "max_new_tokens": 24}
 CLIENT_ARGS = ["--weight-cache-mode", "client", "--weight-cache-kv-restore"]
+# Without deterministic inference a radix-cache hit alone can flip a greedy
+# token against a cold prefill (extend vs prefill numerics), restore or not.
+DETERMINISTIC_ARGS = ["--enable-deterministic-inference", "--attention-backend", "fa4"]
 
 
 def _free_port() -> int:
@@ -203,7 +206,7 @@ class _EngineCrashMixin:
         cls.log_dir.cleanup()
 
     def _server(self, name, client=True, env=None):
-        args = ["--mem-fraction-static", self.MEM_FRACTION]
+        args = ["--mem-fraction-static", self.MEM_FRACTION, *DETERMINISTIC_ARGS]
         if client:
             args += CLIENT_ARGS
         return _Server(
