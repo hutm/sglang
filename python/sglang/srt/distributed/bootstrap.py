@@ -33,6 +33,7 @@ from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
+    get_model,
     get_parallel,
     get_serving,
 )
@@ -163,9 +164,18 @@ def init_parallel_runtime(
         gpu_id=get_device().gpu_id,
     )
 
+    from sglang.srt.weight_cache import kv_restore
+
     # Pre-warm NCCL/RCCL/HCCL to eliminate cold-start latency in first request
-    # Controlled by --pre-warm-nccl flag (default: enabled on AMD GPUs)
-    if get_exec().comm.pre_warm_nccl and (
+    # Controlled by --pre-warm-nccl flag (default: enabled on AMD GPUs). A weight
+    # cache KV restore standby always pre-warms: it cannot run a warmup request
+    # (it holds every KV page), and its first request is a failover's.
+    kv_restore_standby = (
+        device == "cuda"
+        and kv_restore.kv_restore_enabled()
+        and get_model().weight_cache_kv_restore_role == "standby"
+    )
+    if (get_exec().comm.pre_warm_nccl or kv_restore_standby) and (
         parallel.tp_size > 1 or parallel.pp_size > 1 or parallel.moe_ep_size > 1
     ):
         _prewarm_nccl()

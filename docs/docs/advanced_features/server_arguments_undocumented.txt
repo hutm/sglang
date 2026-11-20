@@ -83,6 +83,7 @@
 --trust-mm-content-hashes
 --trust-request-chat-template
 --uno-lora-path
+--weight-cache-kv-restore-role
 --weight-cache-mode
 --weight-cache-socket
 --weight-cache-timeout

@@ -598,5 +598,6 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_first_token_stream",
     "allow_private_media_hosts",
     "weight_cache_kv_restore",
+    "weight_cache_kv_restore_role",
 )
 # fmt: on

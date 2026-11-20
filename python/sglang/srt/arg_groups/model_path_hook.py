@@ -300,6 +300,10 @@ def handle_load_format(server_args: Any):
             "--weight-cache-kv-restore does not support data-parallel attention "
             "(--attn-dp-size > 1) or pipeline parallelism (--pp-size > 1)."
         )
+    if cfg.weight_cache_kv_restore_role != "writer" and not cfg.weight_cache_kv_restore:
+        raise ValueError(
+            "--weight-cache-kv-restore-role standby needs --weight-cache-kv-restore."
+        )
 
 
 def validate_transfer_engine(server_args: Any):
