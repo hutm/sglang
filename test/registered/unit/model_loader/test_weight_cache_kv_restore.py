@@ -718,7 +718,8 @@ def _standby_session(cache):
     session._mode = "standby"
     session._tree_cache = cache
     allocator = cache.token_to_kv_pool_allocator
-    session._held = allocator.alloc(allocator.available_size())
+    session._held = allocator.get_all_free_pages()
+    assert allocator.alloc_pages(session._held) is not None
     return session
 
 
@@ -854,21 +855,69 @@ def test_live_pages_report_frees_with_the_next_allocation():
     assert sent[-1]["reset"] is True
 
 
+def _fake_world(monkeypatch, peers):
+    """A TP group whose other ranks' contributions to each gather come from
+    ``peers`` (one dict per rank: entries, live, ok, remaining_s, old_gone)."""
+    group = SimpleNamespace(world_size=len(peers) + 1, cpu_group=None)
+    monkeypatch.setattr(kv_restore, "_tp_group", lambda: group)
+    rounds = []
+
+    def all_gather_object(out, obj, group=None):
+        rounds.append(obj)
+        if len(rounds) == 1:  # the digest round
+            others = [
+                (
+                    p.get("ok", True),
+                    kv_restore._digest(p["entries"], p["live"]),
+                    p.get("remaining_s", 2.0),
+                    p.get("old_gone", True),
+                )
+                for p in peers
+            ]
+        else:  # the full lists, only when the digests differ
+            others = [(sorted(p["entries"]), sorted(p["live"])) for p in peers]
+        out[:] = [obj, *others]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    return rounds
+
+
+def test_tp_ranks_agree_on_an_adoption_in_one_round_when_they_match(monkeypatch):
+    # Every rank's daemon saw the same commits (the usual case): one gather of
+    # digests, no directory pickled across the ranks.
+    a = (3, -1, (1,), None, None)
+    b = (4, 3, (2,), None, None)
+    rounds = _fake_world(monkeypatch, [{"entries": [a, b], "live": [7]}] * 3)
+    agreed = kv_restore._agree_adoption(
+        ok=True, entries=[a, b], live=[7], remaining_s=1.5, old_gone=True
+    )
+    assert len(rounds) == 1
+    assert agreed.ok and agreed.entries == [a, b] and agreed.live == [7]
+    assert agreed.remaining_s == 2.0 and agreed.all_gone  # the longest grace
+
+
 def test_tp_ranks_agree_on_imported_entries_and_quarantine(monkeypatch):
     # Each rank's daemon may have seen a different last commit; every rank
     # must import the same entries and quarantine the same pages.
     a = (3, -1, (1,), None, None)
     b = (4, 3, (2,), None, None)
-    ranks = [([a, b], [7]), ([a], [8])]
-    group = SimpleNamespace(world_size=2, cpu_group=None)
-    monkeypatch.setattr(kv_restore, "_tp_group", lambda: group)
+    rounds = _fake_world(
+        monkeypatch, [{"entries": [a], "live": [8], "old_gone": False}]
+    )
+    agreed = kv_restore._agree_adoption(
+        ok=True, entries=[a, b], live=[7], remaining_s=1.0, old_gone=True
+    )
+    assert len(rounds) == 2  # digests differ: the full lists follow
+    assert agreed.entries == [a] and agreed.live == [7, 8]
+    assert not agreed.all_gone  # one rank's predecessor is still connected
 
-    def all_gather_object(out, obj, group=None):
-        out[:] = [(sorted(e), sorted(l)) for e, l in ranks]
 
-    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
-    for entries, live in ranks:
-        assert kv_restore._agree_across_tp(entries, live) == ([a], [7, 8])
+def test_a_failed_rank_fails_the_agreement_for_all(monkeypatch):
+    _fake_world(monkeypatch, [{"entries": [], "live": [], "ok": False}])
+    agreed = kv_restore._agree_adoption(
+        ok=True, entries=[], live=[], remaining_s=0.0, old_gone=True
+    )
+    assert not agreed.ok
 
 
 def test_restart_quarantines_the_killed_writers_live_pages_until_the_grace(
@@ -975,10 +1024,14 @@ def test_promotion_can_be_retried_after_one_rank_failed(monkeypatch):
     cache = _cache(allocator)
     session = _standby_session(cache)
     session._conn = standby
-    agreements = [False]  # the first agreement fails: another rank failed
-    monkeypatch.setattr(
-        kv_restore, "_all_ranks", lambda flag: agreements.pop(0) if agreements else flag
-    )
+    real = kv_restore._agree_adoption
+    calls = []
+
+    def agree(**kwargs):  # another rank fails the first agreement
+        calls.append(1)
+        return real(**{**kwargs, "ok": kwargs["ok"] and len(calls) > 1})
+
+    monkeypatch.setattr(kv_restore, "_agree_adoption", agree)
     with pytest.raises(RuntimeError, match="retry"):
         session.promote(timeout_s=5, grace_s=0.5)
     assert session.mode == "standby" and allocator.available_size() == 0
