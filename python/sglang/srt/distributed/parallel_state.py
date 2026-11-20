@@ -212,6 +212,11 @@ def _aiter_capture_registered(ca_comm) -> bool:
     )
 
 
+def get_registered_groups() -> List["GroupCoordinator"]:
+    """Live group coordinators in creation order, which is the same on every rank."""
+    return [group for ref in _groups.values() if (group := ref()) is not None]
+
+
 @register_custom_op(mutates_args=["tensor"])
 @register_split_op()
 def inplace_all_reduce(tensor: torch.Tensor, group_name: str) -> None:
