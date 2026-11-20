@@ -12,19 +12,29 @@ so it starts with the previous engine's prefix cache instead of a cold one.
 Session protocol on one persistent connection (the open connection is the
 writer lease; only one engine writes to a pool at a time):
 
-    engine -> {"type": "kv_attach", "key": {...}}
+    engine -> {"type": "kv_attach", "key": {...}, "role": r, "wait_s": t}
     writer: daemon -> {"status": "restore", <handover>} + one fd per buffer, or
                       {"status": "fresh"} / {"status": "busy"}
+    standby: daemon -> {"status": "standby", "buffers": [...], "token_capacity": n}
+                       + fds (waits up to wait_s for a writer to deposit), or
+                       {"status": "mismatch"} / {"status": "timeout"} /
+                       {"status": "writer_failed"} (the last writer died mid-deposit)
     fresh:  engine -> {"type": "kv_deposit", "desc": desc} + fd   (per buffer)
             engine -> {"type": "kv_layout_done", "count": n, "token_capacity": t}
     writer: engine -> {"type": "kv_commit", "pages": [...]}
             engine -> {"type": "kv_evict", "page_ids": [...]}
             engine -> {"type": "kv_clear"}
             engine -> {"type": "kv_live", "add": [...], "remove": [...], "reset": b}
+    standby: engine -> {"type": "kv_promote"}
+             daemon -> {"status": "promoted", <handover>}; the session is the writer
+    to a writer that inherited from a live predecessor:
+            daemon -> {"type": "kv_quarantine", "pages": [...]}
+            daemon -> {"type": "kv_old_writer_gone"}
 
 <handover> is {"buffers", "token_capacity", "directory", "live",
-"writer_gone_s"}: the committed directory, the pages the previous writers
-allocated but did not commit, and how long ago the last one disconnected.
+"old_writer_alive", "writer_gone_s"}: the committed directory, the pages the
+previous writers allocated but did not commit, whether one of them is still
+connected, and else how long ago the last one disconnected.
 
 A writer's GPU work can outlive its connection: the socket closes early in
 exit() while its kernels may still store into the pool. So a restarted writer
@@ -41,6 +51,13 @@ Operators use two one-shot requests on their own connections, no session:
 ``kv_drop`` frees the retained pool and directory; ``busy`` while an engine
 holds the lease, unless ``force``, which cuts that engine's session first.
 ``python -m sglang.srt.weight_cache.status`` sends them.
+
+A standby maps the pool but never writes to it: its allocator holds every page
+until promotion. Promotion does not wait for the writer to go: it fences it
+(revokes the lease at once). A fenced writer may still be running GPU work, so
+its uncommitted pages, any page it allocates later and any page it evicts later
+are quarantined by the new writer: kept out of reuse until the fenced session
+has ended plus a grace period. Its later commits are ignored.
 """
 
 from __future__ import annotations
@@ -92,10 +109,19 @@ class _Session:
 
     def __init__(self, conn: socket.socket):
         self.conn = conn
+        self.send_lock = threading.Lock()
         self.live: Set[int] = set()
         # Predecessors' pages this writer took over in quarantine; passed on
         # if it dies before they were surely released.
         self.inherited: Set[int] = set()
+        self.fenced = False
+
+    def notify(self, msg: Dict[str, Any]) -> None:
+        try:
+            with self.send_lock:
+                send_msg(self.conn, msg)
+        except OSError as e:
+            logger.warning(f"[KvRestore] could not notify the writer: {e}")
 
 
 class _KvPool(msgspec.Struct):
@@ -106,13 +132,16 @@ class _KvPool(msgspec.Struct):
     token_capacity: int = 0
     directory: Dict[int, PageEntry] = {}
     writer: Optional[_Session] = None
+    # Writers whose lease was revoked by a promotion but still connected.
+    fenced: List[_Session] = []
     # The last writer that disconnected: its live pages and when (monotonic).
     last_writer_live: Set[int] = set()
     last_writer_eof: Optional[float] = None
 
 
 class KvRestoreStore:
-    """The daemon's KV pool: buffer fds, page directory and the writer lease.
+    """The daemon's KV pool: buffer fds, page directory, the writer lease and
+    the writers it fenced.
 
     Holds plain fds only; the daemon makes no CUDA calls for KV.
     """
@@ -120,14 +149,22 @@ class KvRestoreStore:
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._pool: Optional[_KvPool] = None
+        # The last writer died before sealing its pool; until another writer
+        # attaches, standbys fail instead of waiting for a pool that never comes.
+        self._writer_failed = False
 
     def serve_session(self, conn: socket.socket, attach: Dict[str, Any]) -> None:
         """Run one engine's session until it disconnects. Owns ``conn``."""
         session = _Session(conn)
         try:
-            pool = self._attach(session, attach["key"])
-            if pool is not None:
-                self._session_loop(session, pool)
+            if attach.get("role", "writer") == "standby":
+                pool = self._attach_standby(session, attach)
+                if pool is not None:
+                    self._standby_loop(session, pool)
+            else:
+                pool = self._attach(session, attach["key"])
+                if pool is not None:
+                    self._session_loop(session, pool)
         except (ConnectionError, OSError) as e:
             logger.info(f"[KvRestore] session ended: {e}")
         finally:
@@ -144,8 +181,9 @@ class KvRestoreStore:
                 pool.writer = session
                 handover = self._handover(pool)
                 session.inherited = set(handover["live"])
-                send_msg(conn, {"status": "restore", **handover})
-                send_fds(conn, pool.fds)
+                with session.send_lock:
+                    send_msg(conn, {"status": "restore", **handover})
+                    send_fds(conn, pool.fds)
                 logger.info(
                     f"[KvRestore] restoring {len(pool.fds)} KV buffers and "
                     f"{len(pool.directory)} cached pages"
@@ -155,20 +193,84 @@ class KvRestoreStore:
                 self._close_pool(pool)
             pool = _KvPool(key=key, writer=session)
             self._pool = pool
+            self._writer_failed = False
             send_msg(conn, {"status": "fresh"})
             return pool
+
+    def _attach_standby(
+        self, session: _Session, attach: Dict[str, Any]
+    ) -> Optional[_KvPool]:
+        """Map-only attach: wait for a complete pool with this key."""
+        conn = session.conn
+        key = attach["key"]
+        deadline = time.monotonic() + attach.get("wait_s", 1800.0)
+        with self._cond:
+            while True:
+                if self._writer_failed:
+                    send_msg(conn, {"status": "writer_failed"})
+                    return None
+                pool = self._pool
+                if pool is not None and pool.complete:
+                    if pool.key != key:
+                        send_msg(conn, {"status": "mismatch"})
+                        return None
+                    send_msg(
+                        conn,
+                        {
+                            "status": "standby",
+                            "buffers": list(pool.descs),
+                            "token_capacity": pool.token_capacity,
+                        },
+                    )
+                    send_fds(conn, pool.fds)
+                    logger.info(f"[KvRestore] standby mapped {len(pool.fds)} buffers")
+                    return pool
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    send_msg(conn, {"status": "timeout"})
+                    return None
+                self._cond.wait(timeout=remaining)
+
+    def _standby_loop(self, session: _Session, pool: _KvPool) -> None:
+        session.conn.settimeout(None)
+        msg = recv_msg(session.conn)
+        if msg["type"] != "kv_promote":
+            raise ValueError(f"standby sent {msg['type']!r}")
+        with self._cond:
+            if self._pool is not pool:
+                send_msg(session.conn, {"status": "pool_gone"})
+                return
+            old = pool.writer
+            if old is not None:
+                # Revoke the lease now; the old writer may be frozen, not dead.
+                old.fenced = True
+                pool.fenced.append(old)
+            pool.writer = session
+            handover = self._handover(pool)
+            session.inherited = set(handover["live"])
+            with session.send_lock:
+                send_msg(session.conn, {"status": "promoted", **handover})
+            logger.info(
+                f"[KvRestore] standby promoted with {len(pool.directory)} cached "
+                f"pages; {len(pool.fenced)} fenced writers still connected"
+            )
+        self._session_loop(session, pool)
 
     @staticmethod
     def _handover(pool: _KvPool) -> Dict[str, Any]:
         """What a new writer of ``pool`` adopts and quarantines."""
+        live = set(pool.last_writer_live)
+        for old in pool.fenced:
+            live |= old.live
         gone = None
-        if pool.last_writer_eof is not None:
+        if not pool.fenced and pool.last_writer_eof is not None:
             gone = time.monotonic() - pool.last_writer_eof
         return {
             "buffers": list(pool.descs),
             "token_capacity": pool.token_capacity,
             "directory": list(pool.directory.values()),
-            "live": sorted(pool.last_writer_live - pool.directory.keys()),
+            "live": sorted(live - pool.directory.keys()),
+            "old_writer_alive": bool(pool.fenced),
             "writer_gone_s": gone,
         }
 
@@ -179,7 +281,10 @@ class KvRestoreStore:
             while True:
                 msg = recv_msg(conn)
                 with self._cond:
-                    self._apply(session, pool, msg)
+                    if session.fenced:
+                        self._apply_fenced(session, pool, msg)
+                    else:
+                        self._apply(session, pool, msg)
         finally:
             with self._cond:
                 self._end_session(session, pool)
@@ -217,20 +322,51 @@ class KvRestoreStore:
             # A pool with no buffers holds no KV; never hand it over.
             pool.complete = msg["count"] == len(pool.fds) > 0
             pool.token_capacity = msg["token_capacity"]
+            self._cond.notify_all()
         else:
             raise ValueError(f"unknown KV restore message {kind!r}")
 
+    def _apply_fenced(
+        self, session: _Session, pool: _KvPool, msg: Dict[str, Any]
+    ) -> None:
+        """A fenced writer's late messages: its evictions still leave the
+        directory, and what it evicts or allocates is quarantined by the
+        current writer; its commits are ignored."""
+        kind = msg["type"]
+        pages: List[int] = []
+        if kind == "kv_evict":
+            pages = list(msg["page_ids"])
+            for page_id in pages:
+                pool.directory.pop(page_id, None)
+        elif kind == "kv_live":
+            pages = list(msg["add"])
+            session.live.update(pages)
+        elif kind == "kv_deposit":
+            os.close(recv_fds(session.conn, 1)[0])
+        if pages and pool.writer is not None:
+            pool.writer.inherited.update(pages)
+            pool.writer.notify({"type": "kv_quarantine", "pages": pages})
+
     def _end_session(self, session: _Session, pool: _KvPool) -> None:
-        if pool.writer is not session:
+        if session.fenced:
+            pool.fenced.remove(session)
+            pool.last_writer_live |= session.live
+        elif pool.writer is session:
+            pool.writer = None
+            pool.last_writer_live = session.live | session.inherited
+        else:
             return
-        pool.writer = None
-        pool.last_writer_live = session.live | session.inherited
-        pool.last_writer_eof = time.monotonic()
+        if not pool.fenced:
+            pool.last_writer_eof = time.monotonic()
+            if session.fenced and pool.writer is not None:
+                pool.writer.notify({"type": "kv_old_writer_gone"})
         if not pool.complete:
             # Died while depositing: the layout is unusable.
             self._close_pool(pool)
             if self._pool is pool:
                 self._pool = None
+                self._writer_failed = True
+        self._cond.notify_all()
 
     @staticmethod
     def _close_pool(pool: _KvPool) -> None:
@@ -252,14 +388,16 @@ class KvRestoreStore:
                 "bytes": sum(desc[2] for desc in pool.descs),
                 "token_capacity": pool.token_capacity,
                 "cached_pages": len(pool.directory),
-                "server_attached": pool.writer is not None,
+                "server_attached": pool.writer is not None or bool(pool.fenced),
             }
 
     def drop(self, force: bool = False) -> str:
         """Free the retained pool and directory.
 
         Returns ``"busy"`` (and drops nothing) while a server holds the writer
-        lease, unless ``force``: then that server's session is cut first.
+        lease (or a fenced one is still connected), unless ``force``: then
+        those sessions are cut first. A standby that mapped the pool keeps its
+        own mapping; its promotion finds the pool gone.
         Dropping closes the daemon's fds; the GPU memory is released once no
         process maps it any more, i.e. at once when no server is running.
         """
@@ -267,18 +405,23 @@ class KvRestoreStore:
             pool = self._pool
             if pool is None:
                 return "ok"
-            writer = pool.writer
-            if writer is not None:
+            attached = list(pool.fenced)
+            if pool.writer is not None:
+                attached.append(pool.writer)
+            if attached:
                 if not force:
                     return "busy"
+                # The writer and any fenced predecessor still connected.
                 pool.writer = None
-                try:
-                    writer.conn.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+                for session in attached:
+                    try:
+                        session.conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
             self._close_pool(pool)
             self._pool = None
             logger.info("[KvRestore] dropped the retained KV pool")
+            self._cond.notify_all()
             return "ok"
 
     def close(self) -> None:
@@ -286,6 +429,7 @@ class KvRestoreStore:
             if self._pool is not None:
                 self._close_pool(self._pool)
                 self._pool = None
+            self._cond.notify_all()
 
 
 # ===== Engine side =====
