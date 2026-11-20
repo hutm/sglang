@@ -4,17 +4,22 @@ commit/evict ordering (CPU)."""
 import os
 import socket
 import threading
+from array import array
 from types import SimpleNamespace
 
 import torch
 
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.weight_cache import kv_restore
 from sglang.srt.weight_cache.protocol import recv_msg, send_msg
 from sglang.srt.weight_cache.transport import recv_fds, send_fds
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -184,8 +189,121 @@ def _paged(num_pages: int = 16):
     )
 
 
+def _cache(allocator):
+    return UnifiedRadixCache(
+        CacheInitParams(
+            disable=False,
+            req_to_token_pool=SimpleNamespace(),
+            token_to_kv_pool_allocator=allocator,
+            page_size=PAGE,
+            tree_slots=tree_slots_of((ComponentType.FULL,)),
+            # As in an engine with KV restore on.
+            tree_core_backend="python",
+        )
+    )
+
+
 def _tokens(*pages):
     return [t for p in pages for t in range(p * 10, p * 10 + PAGE)]
+
+
+def _match_len(cache, *pages):
+    match = cache.match_prefix(
+        MatchPrefixParams(key=RadixKey(array("q", _tokens(*pages))))
+    )
+    return match.device_prefix_len
+
+
+def test_directory_tree_is_adopted_with_shared_prefixes():
+    # root -> 3 -> 7 -> {9, 11}; page 13's parent is missing (orphan).
+    entries = [
+        (3, -1, tuple(_tokens(3)), None, None),
+        (7, 3, tuple(_tokens(7)), None, None),
+        (9, 7, tuple(_tokens(9)), None, None),
+        (11, 7, tuple(_tokens(11)), None, None),
+        (13, 12, tuple(_tokens(13)), None, None),
+    ]
+    allocator = _paged()
+    cache = _cache(allocator)
+    free_before = allocator.available_size()
+    adopted = kv_restore.import_directory(cache, entries, PAGE)
+    assert adopted == 4 * PAGE
+    # The shared prefix is claimed once, not freed as a duplicate.
+    assert allocator.available_size() == free_before - 4 * PAGE
+    for leaf in (9, 11):
+        match = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", _tokens(3, 7, leaf))))
+        )
+        assert match.device_prefix_len == 3 * PAGE
+        path = cache.path_device_indices(match.last_device_node)
+        assert (path[::PAGE] // PAGE).tolist() == [3, 7, leaf]
+
+
+def test_directory_import_skips_only_the_leaves_with_a_taken_page():
+    # root -> 3 -> {5, 6}; page 6 is already in use, so only 3 -> 5 is adopted.
+    entries = [
+        (3, -1, tuple(_tokens(3)), None, None),
+        (5, 3, tuple(_tokens(5)), None, None),
+        (6, 3, tuple(_tokens(6)), None, None),
+    ]
+    allocator = _paged()
+    cache = _cache(allocator)
+    allocator.alloc_pages(torch.tensor([6]))
+    free_before = allocator.available_size()
+    assert kv_restore.import_directory(cache, entries, PAGE) == 2 * PAGE
+    assert allocator.available_size() == free_before - 2 * PAGE
+    assert 6 not in allocator.get_all_free_pages().tolist()
+
+
+def test_directory_import_into_a_smaller_pool_skips_pages_beyond_it():
+    # The engine maps the leading 8 pages of a 16-page pool: page 12 and its
+    # child are beyond it, so only root -> 3 -> 5 is adopted.
+    entries = [
+        (3, -1, tuple(_tokens(3)), None, None),
+        (5, 3, tuple(_tokens(5)), None, None),
+        (12, 3, tuple(_tokens(12)), None, None),
+        (13, 12, tuple(_tokens(13)), None, None),
+    ]
+    allocator = _paged(num_pages=8)
+    cache = _cache(allocator)
+    free_before = allocator.available_size()
+    assert kv_restore.import_directory(cache, entries, PAGE) == 2 * PAGE
+    assert allocator.available_size() == free_before - 2 * PAGE
+    match = cache.match_prefix(
+        MatchPrefixParams(key=RadixKey(array("q", _tokens(3, 5))))
+    )
+    assert match.device_prefix_len == 2 * PAGE
+
+
+def test_smaller_pool_fits_the_leading_rows_of_the_restored_buffers():
+    # Rows lead, or follow the K/V axis when K and V share one allocation.
+    assert kv_restore.fits_restored(((6, 8), "bfloat16", 96), ((9, 8), "bfloat16", 144))
+    assert kv_restore.fits_restored(
+        ((2, 6, 8), "bfloat16", 192), ((2, 9, 8), "bfloat16", 288)
+    )
+    assert not kv_restore.fits_restored(
+        ((2, 9, 8), "bfloat16", 288), ((2, 6, 8), "bfloat16", 192)
+    )
+    assert not kv_restore.fits_restored(
+        ((2, 6, 4), "bfloat16", 96), ((2, 9, 8), "bfloat16", 288)
+    )
+    assert not kv_restore.fits_restored(
+        ((6, 8), "float16", 96), ((9, 8), "bfloat16", 144)
+    )
+
+
+def test_directory_import_returns_pages_of_duplicate_content():
+    # Two chains with the same tokens: the tree keeps one, the other's page
+    # goes back to the allocator.
+    entries = [
+        (3, -1, tuple(_tokens(3)), None, None),
+        (5, -1, tuple(_tokens(3)), None, None),
+    ]
+    allocator = _paged()
+    cache = _cache(allocator)
+    free_before = allocator.available_size()
+    kv_restore.import_directory(cache, entries, PAGE)
+    assert allocator.available_size() == free_before - PAGE
 
 
 class _FakeEvent:
@@ -249,3 +367,62 @@ def test_live_pages_report_frees_with_the_next_allocation():
     assert sent[1]["add"] == (second[::PAGE] // PAGE).tolist()
     allocator.clear()
     assert sent[-1]["reset"] is True
+
+
+def test_tp_ranks_agree_on_imported_entries_and_quarantine(monkeypatch):
+    # Each rank's daemon may have seen a different last commit; every rank
+    # must import the same entries and quarantine the same pages.
+    a = (3, -1, (1,), None, None)
+    b = (4, 3, (2,), None, None)
+    ranks = [([a, b], [7]), ([a], [8])]
+    group = SimpleNamespace(world_size=2, cpu_group=None)
+    monkeypatch.setattr(kv_restore, "_tp_group", lambda: group)
+
+    def all_gather_object(out, obj, group=None):
+        out[:] = [(sorted(e), sorted(l)) for e, l in ranks]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    for entries, live in ranks:
+        assert kv_restore._agree_across_tp(entries, live) == ([a], [7, 8])
+
+
+def test_restart_quarantines_the_killed_writers_live_pages_until_the_grace(
+    monkeypatch,
+):
+    # A SIGKILLed writer's decode tail was allocated but never committed, and
+    # its dying kernels may still store into those pages: the restarted writer
+    # imports only committed pages and keeps the rest out of reuse until the
+    # grace after the old session's end has passed.
+    now = [100.0]
+    monkeypatch.setattr(kv_restore.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(kv_restore, "_tp_group", lambda: None)
+    store = kv_restore.KvRestoreStore()
+    writer, writer_thread, _ = _session(store)
+    _deposit(writer, b"kv0")
+    send_msg(writer, {"type": "kv_layout_done", "count": 1, "token_capacity": 16})
+    committed = (5, -1, tuple(_tokens(5)), None, None)
+    send_msg(writer, {"type": "kv_commit", "pages": [committed]})
+    send_msg(writer, {"type": "kv_live", "add": [5, 7], "remove": []})
+    _end(writer, writer_thread)  # the daemon has read every message by now
+    now[0] += 0.5
+
+    restarted, restarted_thread, handover = _session(store)
+    assert handover["live"] == [7]  # page 5 is committed, not live
+    assert handover["writer_gone_s"] == 0.5
+    allocator = _paged()
+    cache = _cache(allocator)
+    session = kv_restore.KvRestoreSession("unused", KEY, page_size=PAGE)
+    session._tree_cache = cache
+    assert session._adopt(handover, grace_s=2.0) == 1
+    free = lambda: set(allocator.get_all_free_pages().tolist())  # noqa: E731
+    assert 5 not in free() and 7 not in free()
+    assert _match_len(cache, 5) == PAGE
+
+    now[0] += 1.4  # 0.5 s already passed: 1.5 s of the 2 s grace remain
+    session.sync()
+    assert 7 not in free()
+    now[0] += 0.2
+    session.sync()
+    assert 7 in free() and 5 not in free()
+    _end(restarted, restarted_thread)
+    store.close()

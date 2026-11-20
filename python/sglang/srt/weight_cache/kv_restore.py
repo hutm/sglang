@@ -40,6 +40,7 @@ import os
 import socket
 import threading
 import time
+from array import array
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import msgspec
@@ -277,6 +278,9 @@ class KvRestoreSession:
         self._reservations: List[VmmReservation] = []
         self._tree_cache = None
         self._forward_stream: Optional[torch.cuda.Stream] = None
+        # Quarantine of pages the previous writer may still write: from
+        # adoption until sync() releases it.
+        self._quarantine = _Quarantine()
 
     @property
     def mode(self) -> Optional[str]:
@@ -385,8 +389,8 @@ class KvRestoreSession:
         return tensor
 
     def finish(self, tree_cache, forward_stream: Optional[torch.cuda.Stream]) -> None:
-        """Seal the layout and start streaming directory updates from
-        ``tree_cache`` to the daemon."""
+        """Seal the layout, adopt the restored directory and start streaming
+        directory updates from ``tree_cache``."""
         if self._mode in (None, "off"):
             return
         from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
@@ -423,6 +427,10 @@ class KvRestoreSession:
                 }
             )
         self._conn.settimeout(None)
+        if self._mode == "restore":
+            pages = self._adopt(self._handover, grace_s=_RESTORE_GRACE_S)
+            logger.info(f"[KvRestore] adopted {pages} cached pages")
+            self._handover = {}
         self._start_streaming()
 
     def _start_streaming(self) -> None:
@@ -435,6 +443,174 @@ class KvRestoreSession:
         tree_cache.token_to_kv_pool_allocator.page_listener = LivePageListener(
             send=self._send
         )
+
+    def _adopt(self, handover: Dict[str, Any], *, grace_s: float) -> int:
+        """Import the agreed directory and start the quarantine of the
+        predecessors' uncommitted pages; returns the number of adopted pages."""
+        tw = time.perf_counter()
+        # Separates waiting for the GPU (e.g. a dying predecessor's context on
+        # the same device) from the adoption's own work in the log below.
+        device = torch.device(self._tree_cache.token_to_kv_pool_allocator.device)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        t0 = time.perf_counter()
+        entries = [tuple(e) for e in handover["directory"]]
+        entries, live = _agree_across_tp(entries, handover["live"])
+        t1 = time.perf_counter()
+        adopted_tokens = import_directory(self._tree_cache, entries, self._page_size)
+        t2 = time.perf_counter()
+        gone = handover["writer_gone_s"]
+        q = self._quarantine
+        q.active = True
+        # Seconds of grace still to run, the longest over the TP ranks.
+        q.remaining_s = _max_across_tp(
+            grace_s if gone is None else max(0.0, grace_s - gone)
+        )
+        q.deadline = time.monotonic() + q.remaining_s
+        self._withdraw(set(live))
+        t3 = time.perf_counter()
+        logger.info(
+            f"[KvRestore] adopted {adopted_tokens // self._page_size} pages; "
+            f"quarantined {q.page_count()} "
+            f"(gpu wait {(t0 - tw) * 1e3:.1f} ms, agree {(t1 - t0) * 1e3:.1f} ms, "
+            f"import {(t2 - t1) * 1e3:.1f} ms, "
+            f"quarantine {(t3 - t2) * 1e3:.1f} ms)"
+        )
+        return adopted_tokens // self._page_size
+
+    def _withdraw(self, pages: Set[int]) -> None:
+        """Claim ``pages`` out of the allocator, so nothing reuses them while
+        the previous writer may still write them."""
+        q = self._quarantine
+        allocator = self._tree_cache.token_to_kv_pool_allocator
+        pages = {p for p in pages if 0 < p <= allocator.size // self._page_size}
+        pages -= q.pages
+        if pages:
+            self._quarantine_claim(torch.tensor(sorted(pages), dtype=torch.int64))
+
+    def _quarantine_claim(self, page_ids: torch.Tensor) -> None:
+        allocator = self._tree_cache.token_to_kv_pool_allocator
+        listener, allocator.page_listener = allocator.page_listener, None
+        try:
+            indices = allocator.alloc_pages(page_ids)
+        finally:
+            allocator.page_listener = listener
+        if indices is None:
+            raise RuntimeError(f"[KvRestore] cannot quarantine pages {page_ids}")
+        self._quarantine.add(page_ids.tolist(), indices)
+
+    def sync(self) -> None:
+        """Release the quarantine on every TP rank in the same step, once
+        rank 0's grace has passed."""
+        q = self._quarantine
+        if not q.active:
+            return
+        due = q.deadline is not None and time.monotonic() >= q.deadline
+        if _gather_tp(due)[0]:
+            self.release_quarantine()
+
+    @property
+    def held_tokens(self) -> int:
+        return self._quarantine.page_count() * self._page_size
+
+    def release_quarantine(self) -> int:
+        """End the quarantine: return its pages to the allocator; returns the
+        number of pages released."""
+        q = self._quarantine
+        if not q.active:
+            return 0
+        count = q.page_count()
+        allocator = self._tree_cache.token_to_kv_pool_allocator
+        for indices in q.indices:
+            allocator.free(indices)
+        q.reset()
+        logger.info(f"[KvRestore] released {count} quarantined pages")
+        return count
+
+    def needs_sync(self, now: float) -> bool:
+        """Checked on the rank that pulls requests: a sync is due every
+        SYNC_INTERVAL_S while the quarantine is active."""
+        q = self._quarantine
+        if not q.active or now - q.last_sync < _SYNC_INTERVAL_S:
+            return False
+        q.last_sync = now
+        return True
+
+
+class _Quarantine:
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.active = False
+        self.pages: Set[int] = set()
+        self.indices: List[torch.Tensor] = []
+        self.remaining_s = 0.0
+        self.deadline: Optional[float] = None
+        self.last_sync = 0.0
+
+    def add(self, pages: List[int], indices: torch.Tensor) -> None:
+        self.pages.update(pages)
+        self.indices.append(indices)
+
+    def page_count(self) -> int:
+        return len(self.pages)
+
+
+# How often the request-pulling rank schedules a quarantine sync; arbitrary,
+# bounds how long an expired quarantine stays unreleased.
+_SYNC_INTERVAL_S = 0.1
+
+# A restarted writer cannot tell how long its predecessor's GPU work may
+# still run; arbitrary.
+_RESTORE_GRACE_S = 2.0
+
+
+def _tp_group():
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    return parallel.tp_group if parallel.tp_size > 1 else None
+
+
+def _gather_tp(obj):
+    group = _tp_group()
+    if group is None:
+        return [obj]
+    out = [None] * group.world_size
+    torch.distributed.all_gather_object(out, obj, group=group.cpu_group)
+    return out
+
+
+def _max_across_tp(value: float) -> float:
+    group = _tp_group()
+    if group is None:
+        return value
+    values = [None] * group.world_size
+    torch.distributed.all_gather_object(values, value, group=group.cpu_group)
+    return max(values)
+
+
+def _agree_across_tp(
+    entries: List[PageEntry], live: List[int]
+) -> Tuple[List[PageEntry], List[int]]:
+    """TP ranks keep identical radix caches and allocators, but each rank's
+    daemon may have seen a different last commit. Import only entries every
+    rank has, and quarantine every page any rank saw live; both results are
+    identical on every rank."""
+    group = _tp_group()
+    if group is None:
+        return entries, list(live)
+    mine = (sorted(entries), sorted(live))
+    gathered = [None] * group.world_size
+    torch.distributed.all_gather_object(gathered, mine, group=group.cpu_group)
+    common = set(gathered[0][0])
+    every_live: Set[int] = set()
+    for rank_entries, rank_live in gathered:
+        common &= set(rank_entries)
+        every_live.update(rank_live)
+    agreed = [e for e in gathered[0][0] if e in common]
+    return agreed, sorted(every_live)
 
 
 class LivePageListener:
@@ -459,6 +635,94 @@ class LivePageListener:
     def on_pages_cleared(self) -> None:
         self._released = []
         self._send({"type": "kv_live", "add": [], "remove": [], "reset": True})
+
+
+def import_directory(tree_cache, entries: List[PageEntry], page_size: int) -> int:
+    """Adopt a page directory into ``tree_cache``; returns the number of
+    tokens adopted. Each leaf's root-to-leaf path is imported once, reusing
+    the pages earlier leaves already adopted. Pages whose chain to the root
+    is incomplete are skipped, as are pages beyond this engine's (smaller)
+    pool. All pages are claimed in one allocator call and copied to the
+    device once, so the import does not sync per leaf."""
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+
+    allocator = tree_cache.token_to_kv_pool_allocator
+    # Page 0 is the padding page; a smaller pool uses the leading pages.
+    last_page = allocator.size // page_size
+    paths = _leaf_paths([e for e in entries if 0 < e[0] <= last_page])
+    if not paths:
+        return 0
+    pages = list(dict.fromkeys(e[0] for path in paths for e in path))
+    if allocator.alloc_pages(torch.tensor(pages, dtype=torch.int64)) is None:
+        return _import_paths_one_by_one(tree_cache, paths, page_size)
+    flat = torch.tensor([e[0] for path in paths for e in path], dtype=torch.int64).to(
+        allocator.device
+    )
+    adopted_pages: set = set()
+    adopted = offset = 0
+    for path in paths:
+        cached = 0
+        while cached < len(path) and path[cached][0] in adopted_pages:
+            cached += 1
+        page_ids = flat[offset : offset + len(path)]
+        offset += len(path)
+        tokens: List[int] = []
+        for e in path:
+            tokens.extend(e[2])
+        key = RadixKey(array("q", tokens), extra_key=path[0][3], cache_salt=path[0][4])
+        tree_cache.import_prefix(
+            key, page_ids, cached_prefix_pages=cached, claimed=True
+        )
+        adopted_pages.update(e[0] for e in path)
+        adopted += (len(path) - cached) * page_size
+    return adopted
+
+
+def _leaf_paths(entries: List[PageEntry]) -> List[List[PageEntry]]:
+    """Root-to-leaf page paths whose chain to the root is complete; a path
+    never repeats an earlier path's pages except as its leading prefix."""
+    by_id = {e[0]: e for e in entries}
+    has_child = {e[1] for e in entries}
+    paths = []
+    for leaf in by_id:
+        if leaf in has_child:
+            continue
+        path: List[PageEntry] = []
+        page_id, seen = leaf, set()
+        while page_id != NO_PARENT_PAGE:
+            if page_id not in by_id or page_id in seen:
+                path = []
+                break
+            seen.add(page_id)
+            path.append(by_id[page_id])
+            page_id = by_id[page_id][1]
+        if path:
+            path.reverse()
+            paths.append(path)
+    return paths
+
+
+def _import_paths_one_by_one(tree_cache, paths, page_size: int) -> int:
+    """Fallback when some page is not free: claim per leaf, skip failures."""
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+
+    adopted_pages: set = set()
+    adopted = 0
+    for path in paths:
+        cached = 0
+        while cached < len(path) and path[cached][0] in adopted_pages:
+            cached += 1
+        if cached == len(path):
+            continue
+        tokens: List[int] = []
+        for e in path:
+            tokens.extend(e[2])
+        key = RadixKey(array("q", tokens), extra_key=path[0][3], cache_salt=path[0][4])
+        page_ids = torch.tensor([e[0] for e in path], dtype=torch.int64)
+        if tree_cache.import_prefix(key, page_ids, cached_prefix_pages=cached):
+            adopted_pages.update(e[0] for e in path)
+            adopted += (len(path) - cached) * page_size
+    return adopted
 
 
 class DirectoryListener:
@@ -629,9 +893,30 @@ def restored_bytes() -> int:
     return 0 if _session is None else _session.restored_bytes
 
 
+def held_tokens() -> int:
+    """KV tokens KV restore keeps out of the allocator."""
+    return 0 if _session is None else _session.held_tokens
+
+
 def restored_token_capacity() -> Optional[int]:
     """Token capacity KV sizing must use so the restored buffers fit exactly."""
     return None if _session is None else _session.restored_token_capacity
 
 
 # ===== Scheduler control requests =====
+
+
+def handle_sync(req) -> None:
+    """Advance the quarantine; internal, no reply."""
+    if _session is not None:
+        _session.sync()
+
+
+def due_internal_requests() -> List[Any]:
+    """Requests the request-pulling rank adds to the broadcast so every rank
+    handles them in the same step: a quarantine sync while one is active."""
+    if _session is None or not _session.needs_sync(time.monotonic()):
+        return []
+    from sglang.srt.managers.io_struct import KvRestoreSyncReqInput
+
+    return [KvRestoreSyncReqInput()]
