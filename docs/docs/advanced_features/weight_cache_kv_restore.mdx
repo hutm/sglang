@@ -1,0 +1,83 @@
+---
+title: "Weight Cache KV Restore"
+description: "Keep a server's KV cache alive across engine restarts, crashes included, by holding it in a standalone weight cache daemon."
+---
+
+A standalone weight cache daemon holds a model's weights in GPU memory, so a restarted server maps them instead of reloading the checkpoint (`--weight-cache-mode client`). KV restore extends this to the KV cache: the daemon also keeps the server's KV buffers and a directory of its radix cache. A restarted server maps the same KV memory and starts with the previous server's prefix cache instead of a cold one, so requests that shared a prefix before the restart hit the cache right away.
+
+KV restore is opt-in with `--weight-cache-kv-restore`. It works for a server that exits normally and for one that is killed (`kill -9`, an out-of-memory kill, a crash): the daemon, not the server, owns the memory.
+
+## Enable it
+
+Run the standalone daemon first, on the GPU the server will use, then start the server in client mode with KV restore. Use the same model and parallelism for both.
+
+```bash
+# 1. The daemon: loads the weights once and keeps running.
+python -m sglang.srt.weight_cache.daemon \
+  --model-path MODEL_PATH \
+  --tp-size 1 \
+  --weight-cache-transport vmm_fd
+
+# 2. The server: maps the daemon's weights and, with KV restore, its KV cache.
+python -m sglang.launch_server \
+  --model-path MODEL_PATH \
+  --tp-size 1 \
+  --weight-cache-mode client \
+  --weight-cache-kv-restore
+```
+
+Wait for the daemon to finish loading (it creates a `.ready` file, see `SGLANG_WEIGHT_CACHE_READY_TEMPLATE`) before the first server start. Restart the server with the same arguments after it exits.
+
+`--weight-cache-kv-restore` needs `--weight-cache-mode client` against a standalone daemon and is rejected otherwise. Do not use it with `--weight-cache-mode daemon`: a daemon the server spawns exits with the server, so there is nothing to restore. `--weight-cache-transport vmm_fd` makes the server keep its weight mappings if the daemon exits first, and is the combination tested here.
+
+The first server on a fresh daemon allocates its KV cache as shareable GPU memory and registers it with the daemon, so it starts as a normal server. Later servers log `[KvRestore] attached (restore)` and `[KvRestore] adopted N pages`.
+
+## What survives a restart
+
+- The KV buffers themselves. The restarted server sizes its KV pool to the daemon's and counts it as already allocated, so startup does not need extra free memory for the KV cache.
+- The pages of the radix cache whose forward pass had finished when the previous server stopped, with their prefix structure. This includes a server that was killed with `kill -9` in the middle of generation.
+- Cache hits on adopted prefixes produce the same outputs as a cold prefill, up to the usual numerical differences between a cached and an uncached prefill. For bit-identical results use `--enable-deterministic-inference`.
+
+## What does not survive
+
+- Pages the stopped server was still writing: the decode tail of requests in flight, and pages allocated but not committed. The restarted server keeps them out of its allocator for a short grace period (2 seconds after the previous server's connection closed) because the killed process's GPU work may still be running, and does not reuse them as cache.
+- Anything held outside GPU memory, such as running requests, sessions and CPU-side caches.
+- The KV cache, when the daemon exits or is restarted: the daemon owns it.
+
+## Limits
+
+- The Python radix-cache tree core is required. With KV restore on, the server selects it automatically and does not use the Rust tree core.
+- Not supported together with HiCache (hierarchical cache), `--enable-memory-saver` or KV cache sharding. The server logs a warning and runs without KV restore.
+- Tested end to end on a single GPU (TP 1). Data-parallel attention (`--attn-dp-size` above 1) and pipeline parallelism (`--pp-size` above 1) are not supported: the server refuses them at startup.
+- Not supported with speculative decoding when the weight cache is on (see `--weight-cache-mode`).
+- One server holds the KV pool at a time. A second server on the same daemon starts without KV restore and logs `another engine holds the KV pool`.
+- The daemon keeps one pool, valid for one weight configuration and one KV layout: the model, parallelism, quantization, the page size (`--page-size`), `--kv-cache-dtype` and the indexer KV dtype must match. A server started with a different configuration does not adopt anything: the daemon drops the old pool and the server starts with an empty cache. If the weights and those settings match but a KV buffer does not fit the retained one (a different attention layout, for example), the server drops the pool and starts fresh when the first buffer differs, and otherwise stops with an error asking you to restart it; the pool is gone either way and the next start is fresh. A larger `--mem-fraction-static` cannot grow the pool: the restarted server keeps the retained token capacity, and a smaller one uses the leading part of it.
+
+## Failure modes
+
+| Situation | Behavior |
+| --- | --- |
+| The daemon is not reachable when the server starts | The server logs `daemon unavailable, KV restore off` and runs without KV restore. |
+| Another server holds the pool | The new server logs a warning and runs without KV restore. |
+| The server dies while registering its KV buffers | The daemon discards the incomplete pool. The next server starts fresh. |
+| The daemon exits while a server runs | With `--weight-cache-transport vmm_fd` the server keeps serving; its KV cache is no longer retained. |
+| The KV layout differs from the retained pool | The pool is dropped and nothing of it is adopted. The server starts fresh, or stops with a message naming the buffer if it had already mapped part of the pool (restart it). A standby refuses to start instead of dropping the writer's pool. |
+
+## Inspect and drop the retained cache
+
+The daemon keeps the pool after the server exits, using GPU memory. To see it or to free it:
+
+```bash
+# Show what the daemon retains for GPU 0.
+python -m sglang.srt.weight_cache.status --gpu-id 0 --kv-status
+
+# Free it. Refused while a server is attached.
+python -m sglang.srt.weight_cache.status --gpu-id 0 --kv-drop
+
+# Free it even if a server is attached: the server's KV session is cut.
+python -m sglang.srt.weight_cache.status --gpu-id 0 --kv-drop --force
+```
+
+`--kv-drop` closes the daemon's references to the KV buffers and forgets the page directory. When no server is running, the GPU memory is released as soon as the command returns; with `--force`, a running server keeps its own mapping until it exits. The next server starts with an empty cache (`cached_tokens` is 0). Use `--socket PATH` instead of `--gpu-id` to address a daemon by its socket path (`--weight-cache-socket`).
+
+Exit codes of the status command: 0 on success, 1 when `--kv-drop` is refused because a server is attached, 2 when the daemon cannot be reached or replies unexpectedly.
