@@ -280,6 +280,66 @@ class _EngineCrashMixin:
             f"{in_flight['meta_info']['prompt_tokens']} prompt tokens"
         )
 
+    def test_kv_drop_releases_the_retained_cache(self):
+        from sglang.srt.weight_cache import status
+
+        socket_path = self.paths[1]
+        writer = self._server("drop-writer")
+        try:
+            for prompt in PROMPTS:
+                writer.generate(prompt)
+            time.sleep(1)  # let the last commits reach the daemon
+            # A server holds the lease: a plain drop is refused.
+            self.assertEqual(
+                status.request(socket_path, {"type": "kv_drop"}), {"status": "busy"}
+            )
+        finally:
+            writer.kill()
+
+        retained = status.request(socket_path, {"type": "kv_status"})
+        self.assertTrue(retained["retained"] and not retained["server_attached"])
+        self.assertGreater(retained["cached_pages"], 0)
+        free_before = torch.cuda.mem_get_info(0)[0]
+        cli = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "sglang.srt.weight_cache.status",
+                "--socket",
+                socket_path,
+                "--kv-drop",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        # The pool's memory is freed once the daemon closes its fds.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            freed = torch.cuda.mem_get_info(0)[0] - free_before
+            if freed >= 0.9 * retained["bytes"]:
+                break
+            time.sleep(0.5)
+        self.assertGreaterEqual(freed, 0.9 * retained["bytes"])
+        self.assertEqual(
+            status.request(socket_path, {"type": "kv_status"}),
+            {"status": "ok", "retained": False},
+        )
+
+        restarted = self._server("after-drop")
+        try:
+            cached = restarted.generate(PROMPTS[0])["meta_info"]["cached_tokens"]
+        finally:
+            restarted.kill()
+        self.assertEqual(cached, 0)
+        self.assertNotIn("[KvRestore] adopted", restarted.log())
+        print(
+            f"[{self.MODEL}] kv-drop: released {freed / 2**30:.2f} GiB of "
+            f"{retained['bytes'] / 2**30:.2f} GiB retained; next restart cached "
+            f"{cached} tokens"
+        )
+
 
 class TestEngineCrashDense(_EngineCrashMixin, CustomTestCase):
     MODEL = "Qwen/Qwen3-0.6B"
