@@ -460,3 +460,11 @@ class Model(msgspec.Struct):
             choices=["auto", "torch_ipc", "vmm_fd"],
         ),
     ] = "auto"
+    weight_cache_kv_restore: A[
+        bool,
+        "Keep this engine's KV cache alive in the weight cache daemon: a restarted "
+        "engine maps the same KV memory and adopts the previous radix cache. Needs "
+        "--weight-cache-mode client with a standalone daemon. Not supported with "
+        "HiCache, --enable-memory-saver, KV cache sharding, data-parallel "
+        "attention or pipeline parallelism.",
+    ] = False
