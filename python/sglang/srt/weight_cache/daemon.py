@@ -634,7 +634,13 @@ class WeightCacheDaemon:
             ).start()
             return True
 
-        if req.get("type") == "query_config":
+        if req.get("type") == "kv_status":
+            send_msg(conn, {"status": "ok", **self.kv_store.status()})
+
+        elif req.get("type") == "kv_drop":
+            send_msg(conn, {"status": self.kv_store.drop(bool(req.get("force")))})
+
+        elif req.get("type") == "query_config":
             # Client asks for config without requesting handles
             send_msg(conn, {"status": "ok", "config": self.config.to_dict()})
 

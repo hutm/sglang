@@ -4,6 +4,7 @@ commit/evict ordering (CPU)."""
 import os
 import socket
 import threading
+import time
 from array import array
 from types import SimpleNamespace
 
@@ -176,6 +177,120 @@ def test_session_is_off_when_the_pool_is_busy_or_the_daemon_is_gone(tmp_path):
     )
     session.attach()
     assert session.mode == "off"
+
+
+def _sealed_pool(store):
+    engine, thread, _ = _session(store)
+    _deposit(engine, b"kv0")
+    send_msg(engine, {"type": "kv_layout_done", "count": 1, "token_capacity": 16})
+    send_msg(
+        engine, {"type": "kv_commit", "pages": [(5, -1, (1, 2, 3, 4), None, None)]}
+    )
+    return engine, thread
+
+
+def _wait_for(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert predicate()
+
+
+def test_kv_drop_frees_the_retained_pool_once_the_writer_is_gone():
+    store = kv_restore.KvRestoreStore()
+    assert store.drop() == "ok"  # nothing retained
+    engine, thread = _sealed_pool(store)
+    _wait_for(lambda: store.status().get("cached_pages") == 1)
+    assert store.drop() == "busy"  # the lease is held
+    assert store.status()["retained"]
+    _end(engine, thread)
+    status = store.status()
+    assert status["retained"] and not status["server_attached"]
+    assert status["buffers"] == 1 and status["token_capacity"] == 16
+    assert store.drop() == "ok"
+    assert store.status() == {"retained": False}
+    # The next writer starts fresh: nothing is restored after a drop.
+    engine, thread, reply = _session(store)
+    assert reply == {"status": "fresh"}
+    _end(engine, thread)
+    store.close()
+
+
+def test_kv_drop_force_cuts_the_attached_writer():
+    store = kv_restore.KvRestoreStore()
+    engine, thread = _sealed_pool(store)
+    _wait_for(lambda: store.status().get("cached_pages") == 1)
+    assert store.drop(force=True) == "ok"
+    assert store.status() == {"retained": False}
+    thread.join(timeout=10)
+    assert not thread.is_alive()  # the writer's session ended
+    engine.close()
+    store.close()
+
+
+def test_daemon_serves_kv_status_and_kv_drop():
+    from sglang.srt.weight_cache.daemon import WeightCacheDaemon
+
+    daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
+    daemon.gpu_id = 0
+    daemon.kv_store = kv_restore.KvRestoreStore()
+
+    def ask(msg):
+        client, server = socket.socketpair()
+        send_msg(client, msg)
+        assert daemon._handle_connection(server) is False
+        reply = recv_msg(client)
+        client.close()
+        server.close()
+        return reply
+
+    engine, thread = _sealed_pool(daemon.kv_store)
+    _wait_for(lambda: daemon.kv_store.status().get("cached_pages") == 1)
+    assert ask({"type": "kv_status"})["server_attached"] is True
+    assert ask({"type": "kv_drop"}) == {"status": "busy"}
+    assert ask({"type": "kv_drop", "force": True}) == {"status": "ok"}
+    assert ask({"type": "kv_status"}) == {"status": "ok", "retained": False}
+    thread.join(timeout=10)
+    engine.close()
+
+
+def test_status_cli_sends_kv_drop(tmp_path, capsys):
+    from sglang.srt.weight_cache import status
+
+    path = str(tmp_path / "d.sock")
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(path)
+    server.listen(4)
+    seen = []
+
+    def serve(replies):
+        for reply in replies:
+            conn, _ = server.accept()
+            seen.append(recv_msg(conn))
+            send_msg(conn, reply)
+            conn.close()
+
+    replies = [
+        {"status": "busy"},
+        {"status": "ok"},
+        {"status": "ok", "retained": False},
+    ]
+    thread = threading.Thread(target=serve, args=(replies,))
+    thread.start()
+    assert status.main(["--socket", path, "--kv-drop"]) == 1
+    assert status.main(["--socket", path, "--kv-drop", "--force"]) == 0
+    assert status.main(["--socket", path, "--kv-status"]) == 0
+    thread.join(timeout=10)
+    server.close()
+    assert seen == [
+        {"type": "kv_drop", "force": False},
+        {"type": "kv_drop", "force": True},
+        {"type": "kv_status"},
+    ]
+    out = capsys.readouterr()
+    assert "--force" in out.err and "dropped" in out.out
+    # Without a daemon the CLI fails cleanly.
+    assert status.main(["--socket", path, "--kv-status"]) == 2
 
 
 def _paged(num_pages: int = 16):
