@@ -713,6 +713,130 @@ def test_standby_with_a_different_layout_is_refused():
     store.close()
 
 
+def _standby_session(cache):
+    session = kv_restore.KvRestoreSession("unused", KEY, page_size=PAGE, role="standby")
+    session._mode = "standby"
+    session._tree_cache = cache
+    allocator = cache.token_to_kv_pool_allocator
+    session._held = allocator.alloc(allocator.available_size())
+    return session
+
+
+def _wait_pending(session, pages=(), gone=False):
+    q = session._quarantine
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        with q.lock:
+            if set(pages) <= q.pending and (not gone or q.pending_gone):
+                return
+        time.sleep(0.01)
+    raise AssertionError("daemon note not received")
+
+
+def test_promotion_quarantines_a_fenced_writers_pages_until_it_is_gone(monkeypatch):
+    # Pages the fenced old writer may still write are kept out of reuse: its
+    # uncommitted pages at promotion, and pages it evicts or allocates later,
+    # including pages already adopted into the radix cache, which are
+    # withdrawn with their node. All return only after its session ended plus
+    # the grace.
+    now = [100.0]
+    monkeypatch.setattr(kv_restore.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(kv_restore, "_tp_group", lambda: None)
+    allocator = _paged()
+    cache = _cache(allocator)
+    session = _standby_session(cache)
+    assert allocator.available_size() == 0  # a standby holds every page
+
+    engine, daemon = socket.socketpair()
+    session._conn = engine
+    entries = [
+        (3, -1, tuple(_tokens(3)), None, None),
+        (4, 3, tuple(_tokens(4)), None, None),
+    ]
+    send_msg(
+        daemon,
+        {
+            "status": "promoted",
+            "directory": entries,
+            "live": [5, 9],
+            "old_writer_alive": True,
+            "writer_gone_s": None,
+        },
+    )
+    assert session.promote(timeout_s=5, grace_s=2.0) == (2, 2)
+    assert recv_msg(daemon) == {"type": "kv_promote"}
+    assert allocator.available_size() == (16 - 4) * PAGE
+    assert _match_len(cache, 3, 4) == 2 * PAGE
+    assert session.promote(timeout_s=5, grace_s=2.0) == (2, 2)  # idempotent
+
+    # The fenced writer evicts adopted page 4 and allocates free page 7.
+    send_msg(daemon, {"type": "kv_quarantine", "pages": [4]})
+    send_msg(daemon, {"type": "kv_quarantine", "pages": [7]})
+    _wait_pending(session, pages=[4, 7])
+    assert session.needs_sync(now[0])
+    assert not session.needs_sync(now[0])  # one per interval
+    session.sync()
+    assert session._quarantine.pages == {5, 7, 9, 4}
+    # Page 4 shares a radix node with page 3; the whole node is withdrawn,
+    # page 3 back to the free list.
+    assert _match_len(cache, 3, 4) == 0
+    assert allocator.alloc_pages(torch.tensor([4])) is None
+
+    send_msg(daemon, {"type": "kv_old_writer_gone"})
+    _wait_pending(session, gone=True)
+    session.sync()  # starts the grace
+    now[0] += 1.9
+    session.sync()
+    assert session._quarantine.page_count() == 4
+    now[0] += 0.2
+    session.sync()
+    assert session._quarantine.page_count() == 0
+    assert allocator.available_size() == 16 * PAGE
+    engine.close()
+    daemon.close()
+
+
+def test_pages_held_by_a_request_are_quarantined_when_freed(monkeypatch):
+    # A running request may hold a page the fenced writer evicted: it cannot
+    # be withdrawn from the tree, so it must not return to the free list when
+    # the request frees it.
+    monkeypatch.setattr(kv_restore, "_tp_group", lambda: None)
+    allocator = _paged()
+    cache = _cache(allocator)
+    session = _standby_session(cache)
+    engine, daemon = socket.socketpair()
+    session._conn = engine
+    entries = [(3, -1, tuple(_tokens(3)), None, None)]
+    send_msg(
+        daemon,
+        {
+            "status": "promoted",
+            "directory": entries,
+            "live": [],
+            "old_writer_alive": True,
+            "writer_gone_s": None,
+        },
+    )
+    session.promote(timeout_s=5, grace_s=2.0)
+    match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", _tokens(3)))))
+    cache.inc_lock_ref(match.last_device_node)
+    send_msg(daemon, {"type": "kv_quarantine", "pages": [3]})
+    _wait_pending(session, pages=[3])
+    session.sync()
+    assert session._quarantine.withheld == {3}
+    assert _match_len(cache, 3) == PAGE  # still cached for its user
+
+    allocator.free(torch.arange(3 * PAGE, 4 * PAGE))  # the request lets go
+    assert allocator.alloc_pages(torch.tensor([3])) is None  # not reusable
+    session.sync()
+    assert session._quarantine.pages == {3}
+    assert session._quarantine.withheld == set()
+    assert session.release_quarantine() == 1
+    assert allocator.alloc_pages(torch.tensor([3])) is not None
+    engine.close()
+    daemon.close()
+
+
 def test_live_pages_report_frees_with_the_next_allocation():
     # Allocations are sent at once (before the KV is written); frees ride the
     # next allocation, which they must precede so a reused page stays live.
@@ -787,6 +911,20 @@ def test_restart_quarantines_the_killed_writers_live_pages_until_the_grace(
     assert 7 in free() and 5 not in free()
     _end(restarted, restarted_thread)
     store.close()
+
+
+def test_warm_up_leaves_the_allocator_and_tree_unchanged():
+    # The warm-up exercises adoption, withdrawal and the quarantine on scratch
+    # pages at startup; it must not leave pages taken, withheld or cached.
+    allocator = _paged()
+    cache = _cache(allocator)
+    session = kv_restore.KvRestoreSession("unused", KEY, page_size=PAGE)
+    session._tree_cache = cache
+    free_before = sorted(allocator.get_all_free_pages().tolist())
+    session._warm_up()
+    assert sorted(allocator.get_all_free_pages().tolist()) == free_before
+    assert allocator.withheld_pages is None and allocator.withheld_freed == []
+    assert cache.tree_core.root_node.children == {}
 
 
 def test_waiting_standby_fails_when_the_writer_dies_mid_deposit():

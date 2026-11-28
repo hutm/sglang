@@ -589,6 +589,24 @@ class TestPrepareServerArgs(CustomTestCase):
             ):
                 handle_load_format(args)
 
+    def test_weight_cache_kv_restore_standby_role_needs_kv_restore(self):
+        handle_load_format(
+            ServerArgs(
+                model_path="dummy",
+                weight_cache_mode="client",
+                weight_cache_kv_restore=True,
+                weight_cache_kv_restore_role="standby",
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "needs --weight-cache-kv-restore"):
+            handle_load_format(
+                ServerArgs(
+                    model_path="dummy",
+                    weight_cache_mode="client",
+                    weight_cache_kv_restore_role="standby",
+                )
+            )
+
     def test_eplb_recorder_mode_compatibility(self):
         def make_args(mode):
             return ServerArgs(

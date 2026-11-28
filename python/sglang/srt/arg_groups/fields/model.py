@@ -468,3 +468,13 @@ class Model(msgspec.Struct):
         "HiCache, --enable-memory-saver, KV cache sharding, data-parallel "
         "attention or pipeline parallelism.",
     ] = False
+    weight_cache_kv_restore_role: A[
+        str,
+        Arg(
+            help="With --weight-cache-kv-restore: 'writer' restores or registers "
+            "the daemon's KV pool and serves; 'standby' maps the writer's pool "
+            "without writing to it until it is promoted with "
+            "Engine.kv_restore_promote (a warm standby on the same GPUs).",
+            choices=["writer", "standby"],
+        ),
+    ] = "writer"
