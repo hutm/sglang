@@ -1,8 +1,8 @@
 """Weight cache end to end without an orchestrator: the server process tree is
-SIGKILLed mid-generation, and a restarted one serves from the daemon's weights
-and KV cache. Restarted outputs must equal the crashed server's and a
-disk-loaded server's, and the crashed server's in-flight pages must not be
-adopted."""
+SIGKILLed mid-generation, and a new one (a restarted writer, or a warm standby
+promoted through the Engine API) serves from the daemon's weights and KV cache.
+Restarted outputs must equal the crashed server's and a disk-loaded server's,
+and the crashed server's in-flight pages must not be adopted."""
 
 import json
 import os
@@ -341,6 +341,64 @@ class _EngineCrashMixin:
             f"[{self.MODEL}] kv-drop: released {freed / 2**30:.2f} GiB of "
             f"{retained['bytes'] / 2**30:.2f} GiB retained; next restart cached "
             f"{cached} tokens"
+        )
+
+    def test_standby_promoted_after_the_writer_is_killed(self):
+        import sglang as sgl
+
+        writer = self._server("writer-for-standby")
+        standby = None
+        try:
+            first = [writer.generate(p)["text"] for p in PROMPTS]
+            time.sleep(1)  # let the last commits reach the daemon
+
+            free_before = torch.cuda.mem_get_info()[0]
+            started = time.monotonic()
+            standby = sgl.Engine(
+                model_path=self.MODEL,
+                weight_cache_mode="client",
+                weight_cache_kv_restore=True,
+                weight_cache_kv_restore_role="standby",
+                mem_fraction_static=float(self.MEM_FRACTION),
+            )
+            standby_ready_s = time.monotonic() - started
+            standby_bytes = free_before - torch.cuda.mem_get_info()[0]
+
+            partial = writer.kill_mid_generation(IN_FLIGHT)
+            started = time.monotonic()
+            adopted = standby.kv_restore_promote(10, quarantine_grace_s=0.5)
+            promote_s = time.monotonic() - started
+            outs = [standby.generate(p, PARAMS) for p in PROMPTS]
+            resumed = standby.generate(IN_FLIGHT + partial, PARAMS)
+            in_flight = standby.generate(IN_FLIGHT, PARAMS)
+        finally:
+            writer.kill()
+            if standby is not None:
+                standby.shutdown()
+        reference, disk_ready_s, _ = self._disk_reference()
+
+        # Weights and KV pool are the daemon's: the standby adds far less
+        # than its static budget (context, activations and graphs only).
+        self.assertLess(standby_bytes, 0.1 * torch.cuda.mem_get_info()[1])
+        self.assertGreater(adopted, 0)
+        self.assertLess(promote_s, 5.0)
+        cached = outs[0]["meta_info"]["cached_tokens"]
+        self.assertGreater(cached, len(PREFIX) // 8)
+        self.assertEqual([o["text"] for o in outs], first)
+        self.assertEqual([o["text"] for o in outs] + [in_flight["text"]], reference)
+        # Nothing the killed writer decoded is reused.
+        self.assertLessEqual(
+            resumed["meta_info"]["cached_tokens"],
+            in_flight["meta_info"]["prompt_tokens"],
+        )
+        print(
+            f"[{self.MODEL}] standby: added {standby_bytes / 2**30:.2f} GiB, "
+            f"ready {standby_ready_s:.1f} s vs disk "
+            f"ready {disk_ready_s:.1f} s; promote after SIGKILL "
+            f"{promote_s * 1e3:.0f} ms adopted {adopted} pages; first request "
+            f"cached {cached} tokens; resumed prompt cached "
+            f"{resumed['meta_info']['cached_tokens']} of "
+            f"{in_flight['meta_info']['prompt_tokens']} prompt tokens"
         )
 
 

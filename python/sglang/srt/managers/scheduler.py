@@ -183,6 +183,8 @@ from sglang.srt.managers.io_struct import (
     InitWeightsSendGroupForRemoteInstanceReqInput,
     InitWeightsSendGroupForRemoteInstanceReqOutput,
     InitWeightsUpdateGroupReqInput,
+    KvRestorePromoteReqInput,
+    KvRestoreReleaseQuarantineReqInput,
     KvRestoreSyncReqInput,
     ListExternalCorporaReqInput,
     ListExternalCorporaReqOutput,
@@ -2099,6 +2101,11 @@ class Scheduler(
                 (
                     CheckWeightsReqInput,
                     self.weight_updater.check_weights,
+                ),
+                (KvRestorePromoteReqInput, kv_restore.handle_promote),
+                (
+                    KvRestoreReleaseQuarantineReqInput,
+                    kv_restore.handle_release_quarantine,
                 ),
                 (KvRestoreSyncReqInput, kv_restore.handle_sync),
                 (SlowDownReqInput, self.slow_down),
