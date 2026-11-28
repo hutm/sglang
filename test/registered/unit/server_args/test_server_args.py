@@ -565,6 +565,30 @@ class TestPrepareServerArgs(CustomTestCase):
         # daemon to build the same static EPLB layout as the engine.
         handle_load_format(args)
 
+    def test_weight_cache_kv_restore_refuses_attn_dp_and_pp(self):
+        handle_load_format(
+            ServerArgs(
+                model_path="dummy",
+                weight_cache_mode="client",
+                weight_cache_kv_restore=True,
+            )
+        )
+        for extra in ({"attn_dp_size": 2, "tp_size": 2}, {"pp_size": 2}):
+            args = ServerArgs(
+                model_path="dummy",
+                weight_cache_mode="client",
+                weight_cache_kv_restore=True,
+                **extra,
+            )
+            with (
+                self.subTest(**extra),
+                self.assertRaisesRegex(
+                    ValueError,
+                    "does not support data-parallel attention .* or pipeline",
+                ),
+            ):
+                handle_load_format(args)
+
     def test_eplb_recorder_mode_compatibility(self):
         def make_args(mode):
             return ServerArgs(

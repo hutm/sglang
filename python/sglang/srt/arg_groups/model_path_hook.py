@@ -286,6 +286,21 @@ def handle_load_format(server_args: Any):
             "(--weight-cache-mode off) for this configuration."
         )
 
+    if cfg.weight_cache_kv_restore and cfg.weight_cache_mode != "client":
+        raise ValueError(
+            "--weight-cache-kv-restore needs --weight-cache-mode client with a "
+            "standalone daemon (python -m sglang.srt.weight_cache.daemon): an "
+            "engine-spawned daemon exits with its engine, so it has no KV to "
+            "restore."
+        )
+    if cfg.weight_cache_kv_restore and (cfg.attn_dp_size > 1 or cfg.pp_size > 1):
+        # The daemon keeps one KV pool and one radix directory per GPU, written
+        # by one scheduler; attention-DP and pipeline stages are not handled.
+        raise ValueError(
+            "--weight-cache-kv-restore does not support data-parallel attention "
+            "(--attn-dp-size > 1) or pipeline parallelism (--pp-size > 1)."
+        )
+
 
 def validate_transfer_engine(server_args: Any):
     cfg = resolving_view(server_args)
