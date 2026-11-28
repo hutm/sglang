@@ -68,6 +68,12 @@ def non_native_slots(tree_slots) -> list:
 def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
     if params.enable_session_radix_cache:
         return "session-aware caching requires the Python TreeCore"
+    from sglang.srt.weight_cache import kv_restore
+
+    if kv_restore.current_session() is not None:
+        # Its directory listens to per-node device stores/removes, which the
+        # Rust TreeCore keeps inside the extension.
+        return "weight cache KV restore requires the Python TreeCore"
     if params.tree_slots is not None and several_window_slots(params.tree_slots):
         return "a tree with several window slots requires the Python TreeCore"
     if params.tree_slots is not None and non_native_slots(params.tree_slots):
