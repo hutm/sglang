@@ -49,6 +49,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.watchdog import WatchdogRaw
+from sglang.srt.weight_cache import kv_restore
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
@@ -200,7 +201,10 @@ class SchedulerInvariantChecker:
         # The token sub-pool's capacity as the stats report it: the sized cap
         # with a window, the schedulable token count with state.
         total = ps.full_capacity
-        session_held = self.pool_stats_observer.session_held_tokens()
+        # Pages KV restore keeps out of the allocator count like session-held pages.
+        session_held = (
+            self.pool_stats_observer.session_held_tokens() + kv_restore.held_tokens()
+        )
         if ps.windows or ps.is_hybrid_ssm:
             protected = self.tree_cache.full_protected_size()
         else:
