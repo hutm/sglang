@@ -165,6 +165,8 @@ class TestWeightCacheKvRestore(CustomTestCase):
                 weight_cache_mode="client",
                 weight_cache_kv_restore=True,
                 weight_cache_kv_restore_role="standby",
+                enable_deterministic_inference=True,
+                attention_backend="fa4",
                 mem_fraction_static=0.3,
                 log_level="info",
             )
