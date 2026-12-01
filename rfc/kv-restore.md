@@ -1,22 +1,25 @@
-### Checklist
+<!--
+Template: sgl-project/sglang "Feature request" issue form (SGLang has no RFC template; RFCs are posted through it).
+Title: [Feature] [RFC] Keep the KV cache and radix cache across server restarts (KV restore on the weight cache daemon)
+Fields of the form: Checklist, Motivation, Related resources. The "##" sections below are free-form
+sections inside Motivation; paste everything from "### Motivation
 
-- [x] If this is not a feature request but a general question, please start a discussion at `github.com/sgl-project/sglang/discussions`. Otherwise, it will be closed.
-- [x] Please use English. Otherwise, it will be closed.
+**The problem.** When an SGLang server restarts, it loses everything it had learned about recent prompts.
 
-### Motivation
+A serving server keeps the attention state of recent prompts in its KV cache, organised as a radix tree. A new request that starts with the same text (a long system prompt, a chat history, a shared document) reuses that state instead of computing it again. On a busy server this cache is what keeps time-to-first-token low.
 
-The weight cache daemon (`sgl-project/sglang#27139`) lets a restarted server skip loading its weights. The restarted server still starts with an empty KV cache. Every prompt it served before is computed again, right when it is recovering from a crash or a rolling restart. The weight cache roadmap (`sgl-project/sglang#33522`) has an empty "KV Restore?" section and a "KV reuse ... on restart" item, and the LMSYS post on fast recovery lists "KV cache restore" among the open directions.
+Servers restart for ordinary reasons: a crash, an out-of-memory kill, a node drain, a rolling upgrade. The weight cache daemon (`sgl-project/sglang#27139`) already makes the restart itself cheap: it keeps the model weights in GPU memory, and the new server maps them instead of loading them from disk. But the KV cache is still thrown away. The restarted server starts cold, so every request that arrives in the next minutes computes its whole prompt again, at the moment when traffic that queued up during the outage is arriving all at once. The weight cache roadmap (`sgl-project/sglang#33522`) already names this gap: its "KV Restore?" section is empty and "KV reuse ... on restart" is an open item, and the LMSYS post on fast recovery lists "KV cache restore" among the open directions.
 
-The daemon already outlives the server on the same GPU. If it also held the server's KV memory, the next server could map the same bytes and adopt the old radix cache. Nothing is copied, offloaded or recomputed.
+**The idea.** The daemon already outlives the server on the same GPU. If it also kept the server's KV memory, the next server could map the same memory and adopt the old radix cache. No KV is copied to the CPU, written to disk or recomputed; the bytes never leave the GPU.
 
-This RFC proposes that as a first version (v1, "restart survival"):
+**What this RFC proposes (v1, "restart survival"):**
 
-- The KV cache and the radix cache survive a server restart, including `kill -9`, as long as the daemon keeps running.
-- It is opt-in. Nothing changes otherwise.
-- One server writes to a pool at a time.
-- No orchestrator is needed. A plain `sglang.launch_server` restarted by a script or by Kubernetes gets it.
+- The KV cache and the radix cache survive a server restart, including a crash or `kill -9`, as long as the daemon keeps running.
+- It is opt-in. Nothing changes for anyone who does not turn it on.
+- Only one server writes to a given KV pool at a time.
+- It needs no orchestrator: a plain `sglang.launch_server` restarted by a script or by Kubernetes gets it.
 
-A second step (phase 2, "warm standby": a second server on the same GPUs takes over from the first) already works in a prototype. It needs more API and some hardening, so it is described briefly at the end and would get its own RFC.
+A second step, a warm standby server that takes over from a failed one within one to two seconds, already works in a prototype. It needs more API and some hardening, so it is summarised at the end and would get its own RFC.
 
 It builds on the `vmm_fd` weight transport that `sgl-project/sglang#46953` merged (`--weight-cache-transport vmm_fd`). KV restore itself does not need that transport, but it is the combination we test. `sgl-project/sglang#46953` lists "release and re-attach the KV cache together with the weights" among its planned follow-ups; this RFC covers the restart half of that item (the KV cache outlives the server and a new server re-attaches it), and we would like to coordinate with the authors of `sgl-project/sglang#46953` so the two efforts end up as one design. We did not find other KV restore work in SGLang: the "KV Restore?" heading on `sgl-project/sglang#33522` is empty and its "KV reuse" and "standby orchestration ... KV handoff" items are unclaimed.
 
@@ -198,7 +201,7 @@ Independent of this stack and reviewable on their own: "[Fix] weight_cache: Serv
 - Weight cache: `sgl-project/sglang#27139` (merged), roadmap `sgl-project/sglang#33522`, daemon and transport abstraction `sgl-project/sglang#33279` (merged), `vmm_fd` transport `sgl-project/sglang#46953` (merged; KV re-attach listed as a follow-up), daemon status CLI `sgl-project/sglang#39256` (open), resident weight memory in KV sizing `sgl-project/sglang#34053` (merged)
 - Weight-only warm standby for DeepSeek V4.1: `sgl-project/sglang#44241` (open)
 - Engine initialization snapshots: `sgl-project/sglang#43965` (RFC, open), `sgl-project/sglang#40736` (open); AOT KV cartridges: `sgl-project/sglang#53151` (open)
-- LMSYS post: `lmsys.org/blog/2026-08-21-sglang-fast-recovery`
+- LMSYS post: https://www.lmsys.org/blog/2026-08-21-sglang-fast-recovery
 - KV owned outside the scheduler: `sgl-project/sglang#35648` (shared KV pool for same-GPU replicas, closed), `sgl-project/sglang#37372` (out-of-process HiCache data plane, open)
 - Agentic cache roadmap (HiCache linker): `sgl-project/sglang#43098` (open)
 - Earlier radix-tree preservation across sleep: `sgl-project/sglang#23231` (closed, not merged)
@@ -208,4 +211,3 @@ Independent of this stack and reviewable on their own: "[Fix] weight_cache: Serv
 cc liusy58, QiuMike, alexnails, Shunkangz, hzh0425, hnyls2002, xiezhq-hermann
 
 The prototype and this write-up were prepared with AI assistance; we have reviewed and tested them.
-
