@@ -1,8 +1,9 @@
-<!--
-Template: sgl-project/sglang "Feature request" issue form (SGLang has no RFC template; RFCs are posted through it).
-Title: [Feature] [RFC] Keep the KV cache and radix cache across server restarts (on the weight cache daemon)
-Fields of the form: Checklist, Motivation, Related resources. The "##" sections below are free-form
-sections inside Motivation; paste everything from "### Motivation
+### Checklist
+
+- [x] If this is not a feature request but a general question, please start a discussion at `github.com/sgl-project/sglang/discussions`. Otherwise, it will be closed.
+- [x] Please use English. Otherwise, it will be closed.
+
+### Motivation
 
 **The problem.** When an SGLang server restarts, it loses everything it had learned about recent prompts.
 
