@@ -1395,6 +1395,34 @@ def restored_token_capacity() -> Optional[int]:
 # ===== Scheduler control requests =====
 
 
+def handle_promote(req):
+    """Promote this rank's standby session; runs on every TP rank."""
+    from sglang.srt.managers.io_struct import KvRestorePromoteReqOutput
+
+    if _session is None:
+        return KvRestorePromoteReqOutput(
+            success=False, message="KV restore is not enabled on this engine"
+        )
+    try:
+        adopted, quarantined = _session.promote(req.timeout_s, req.quarantine_grace_s)
+    except RuntimeError as e:
+        return KvRestorePromoteReqOutput(success=False, message=str(e))
+    return KvRestorePromoteReqOutput(
+        success=True,
+        message="",
+        adopted_pages=adopted,
+        quarantined_pages=quarantined,
+    )
+
+
+def handle_release_quarantine(req):
+    """Release the quarantine early; runs on every TP rank in the same step."""
+    from sglang.srt.managers.io_struct import KvRestoreReleaseQuarantineReqOutput
+
+    released = 0 if _session is None else _session.release_quarantine()
+    return KvRestoreReleaseQuarantineReqOutput(released_pages=released)
+
+
 def handle_sync(req) -> None:
     """Advance the quarantine; internal, no reply."""
     if _session is not None:
