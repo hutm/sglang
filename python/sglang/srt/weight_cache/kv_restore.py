@@ -236,9 +236,10 @@ class KvRestoreStore:
         msg = recv_msg(session.conn)
         if msg["type"] != "kv_promote":
             raise ValueError(f"standby sent {msg['type']!r}")
+        seq = msg.get("seq")
         with self._cond:
             if self._pool is not pool:
-                send_msg(session.conn, {"status": "pool_gone"})
+                send_msg(session.conn, {"status": "pool_gone", "seq": seq})
                 return
             old = pool.writer
             if old is not None:
@@ -246,15 +247,18 @@ class KvRestoreStore:
                 old.fenced = True
                 pool.fenced.append(old)
             pool.writer = session
-            handover = self._handover(pool)
-            session.inherited = set(handover["live"])
-            with session.send_lock:
-                send_msg(session.conn, {"status": "promoted", **handover})
+            self._reply_promoted(session, pool, seq)
             logger.info(
                 f"[KvRestore] standby promoted with {len(pool.directory)} cached "
                 f"pages; {len(pool.fenced)} fenced writers still connected"
             )
         self._session_loop(session, pool)
+
+    def _reply_promoted(self, session: _Session, pool: _KvPool, seq) -> None:
+        handover = self._handover(pool)
+        session.inherited = set(handover["live"])
+        with session.send_lock:
+            send_msg(session.conn, {"status": "promoted", "seq": seq, **handover})
 
     @staticmethod
     def _handover(pool: _KvPool) -> Dict[str, Any]:
@@ -315,6 +319,10 @@ class KvRestoreStore:
             pool.last_writer_eof = None
             session.inherited = set()
             logger.info("[KvRestore] the engine discarded the retained KV pool")
+        elif kind == "kv_promote":
+            # A retry: another rank's promotion failed after this daemon had
+            # already switched the lease, so the whole engine promotes again.
+            self._reply_promoted(session, pool, msg.get("seq"))
         elif kind == "kv_deposit":
             pool.fds.extend(recv_fds(session.conn, 1))
             pool.descs.append(tuple(msg["desc"]))
@@ -341,6 +349,9 @@ class KvRestoreStore:
         elif kind == "kv_live":
             pages = list(msg["add"])
             session.live.update(pages)
+        elif kind == "kv_promote":
+            with session.send_lock:
+                send_msg(session.conn, {"status": "fenced", "seq": msg.get("seq")})
         elif kind == "kv_deposit":
             os.close(recv_fds(session.conn, 1)[0])
         if pages and pool.writer is not None:
@@ -504,6 +515,7 @@ class KvRestoreSession:
         # Standby: every page, held so nothing writes into the writer's pool.
         self._held: Optional[torch.Tensor] = None
         self._promoted_pages: Optional[int] = None
+        self._promote_seq = 0
         # Quarantine of pages a predecessor writer may still write: from
         # adoption until release, with daemon notes collected by a reader
         # thread and applied identically on every TP rank by sync().
@@ -771,21 +783,32 @@ class KvRestoreSession:
         may be frozen, not dead), this engine adopts the committed directory and
         quarantines the old writer's uncommitted pages. Returns (adopted pages,
         quarantined pages). ``timeout_s`` bounds the daemon exchange only.
-        Idempotent; collective over the TP group."""
+        Collective over the TP group and retryable: if any rank's exchange
+        fails, every rank raises with its standby state unchanged, and a retry
+        is answered again by the daemons that had already switched the lease
+        (a daemon treats a repeated promote from its writer as a no-op)."""
         if self._mode != "standby":
             if self._promoted_pages is None:
                 raise RuntimeError(f"[KvRestore] not a standby (mode {self._mode})")
             return self._promoted_pages, self._quarantine.page_count()
         t0 = time.perf_counter()
         self._conn.settimeout(timeout_s)
+        self._promote_seq += 1
+        seq = self._promote_seq
         try:
-            self._send({"type": "kv_promote"})
+            send_msg(self._conn, {"type": "kv_promote", "seq": seq})
             reply = recv_msg(self._conn)
+            while reply.get("seq", seq) != seq:
+                # The answer to an earlier attempt that timed out.
+                reply = recv_msg(self._conn)
         except OSError as e:
             reply = {"status": f"error: {e}"}
         t1 = time.perf_counter()
         if not _all_ranks(reply["status"] == "promoted"):
-            raise RuntimeError(f"[KvRestore] promotion failed: {reply['status']}")
+            raise RuntimeError(
+                f"[KvRestore] promotion failed on at least one rank (this rank: "
+                f"{reply['status']}); the standby is unchanged, retry"
+            )
         t2 = time.perf_counter()
         self._conn.settimeout(None)
         allocator = self._tree_cache.token_to_kv_pool_allocator
