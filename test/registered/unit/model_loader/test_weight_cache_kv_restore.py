@@ -8,6 +8,7 @@ import time
 from array import array
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
@@ -89,6 +90,141 @@ def test_engine_dying_before_the_layout_is_sealed_drops_the_pool():
     assert reply == {"status": "fresh"}
     _end(engine, thread)
     store.close()
+
+
+def _attach_with(store, key):
+    engine, daemon = socket.socketpair()
+    send_msg(engine, {"type": "kv_attach", "key": key})
+    attach = recv_msg(daemon)
+    thread = threading.Thread(target=store.serve_session, args=(daemon, attach))
+    thread.start()
+    return engine, thread, recv_msg(engine)
+
+
+def test_a_different_page_size_or_kv_dtype_never_restores_the_pool():
+    store = kv_restore.KvRestoreStore()
+    base = dict(KEY, kv_layout={"page_size": 4, "kv_cache_dtype": "auto"})
+    engine, thread, reply = _attach_with(store, base)
+    assert reply == {"status": "fresh"}
+    _deposit(engine, b"kv0")
+    send_msg(engine, {"type": "kv_layout_done", "count": 1, "token_capacity": 16})
+    send_msg(
+        engine, {"type": "kv_commit", "pages": [(5, -1, (1, 2, 3, 4), None, None)]}
+    )
+    _end(engine, thread)
+
+    different = [
+        dict(base, kv_layout={"page_size": 8, "kv_cache_dtype": "auto"}),
+        dict(base, kv_layout={"page_size": 4, "kv_cache_dtype": "fp8_e4m3"}),
+    ]
+    for key in different:
+        engine, thread, reply = _attach_with(store, key)
+        # The old pool is dropped and its directory is not handed over.
+        assert reply == {"status": "fresh"}
+        _end(engine, thread)
+        engine, thread, reply = _attach_with(store, base)
+        assert reply == {"status": "fresh"}  # nothing was kept for the old key
+        _deposit(engine, b"kv0")
+        send_msg(engine, {"type": "kv_layout_done", "count": 1, "token_capacity": 16})
+        _end(engine, thread)
+    # The same layout does restore.
+    engine, thread, reply = _attach_with(store, base)
+    assert reply["status"] == "restore"
+    _end(engine, thread)
+    store.close()
+
+
+def test_kv_layout_key_has_the_page_size_and_kv_formats(monkeypatch):
+    from sglang.srt import runtime_context
+
+    def key(page_size, dtype):
+        monkeypatch.setattr(
+            runtime_context,
+            "get_schedule",
+            lambda: SimpleNamespace(page_size=page_size),
+        )
+        monkeypatch.setattr(
+            runtime_context,
+            "get_model",
+            lambda: SimpleNamespace(kv_cache_dtype=dtype, indexer_kv_cache_dtype=None),
+        )
+        return kv_restore.kv_layout_key()
+
+    assert key(64, "auto") == key(64, "auto")
+    assert key(64, "auto") != key(128, "auto")
+    assert key(64, "auto") != key(64, "fp8_e4m3")
+
+
+def _restoring_session(store, descs):
+    """A KvRestoreSession in restore mode against a real store session."""
+    engine, thread, reply = _attach_with(store, KEY)
+    assert reply == {"status": "fresh"}
+    for _ in descs:
+        _deposit(engine, b"kv")
+    send_msg(
+        engine, {"type": "kv_layout_done", "count": len(descs), "token_capacity": 16}
+    )
+    _end(engine, thread)
+    conn, daemon = socket.socketpair()
+    send_msg(conn, {"type": "kv_attach", "key": KEY})
+    attach = recv_msg(daemon)
+    thread = threading.Thread(target=store.serve_session, args=(daemon, attach))
+    thread.start()
+    session = kv_restore.KvRestoreSession("unused", KEY, page_size=PAGE)
+    reply = recv_msg(conn)
+    assert reply["status"] == "restore"
+    session._conn = conn
+    session._mode = "restore"
+    session._restore_descs = [tuple(d) for d in reply["buffers"]]
+    session._restore_fds = recv_fds(conn, len(session._restore_descs))
+    session._restore_token_capacity = reply["token_capacity"]
+    session._handover = reply
+    return session, conn, thread
+
+
+def test_a_kv_buffer_that_does_not_fit_the_retained_pool_drops_it(monkeypatch):
+    store = kv_restore.KvRestoreStore()
+    session, conn, thread = _restoring_session(store, [DESC])
+
+    class _FreshPath(Exception):
+        pass
+
+    def fresh(*args, **kwargs):
+        raise _FreshPath
+
+    monkeypatch.setattr(kv_restore, "_posix_fd_allocation", fresh)
+    # First buffer: a different KV dtype with the same byte count.
+    with pytest.raises(_FreshPath):  # continued as a fresh writer
+        session.allocate((8, 2), torch.float16, "cuda:0")
+    assert session.mode == "fresh" and session.restored_bytes == 0
+    assert session.restored_token_capacity is None
+    _wait_for_pool_gone(store)
+    conn.close()
+    thread.join(timeout=10)
+    store.close()
+
+
+def test_a_later_kv_buffer_that_does_not_fit_drops_the_pool_and_fails(monkeypatch):
+    store = kv_restore.KvRestoreStore()
+    session, conn, thread = _restoring_session(store, [DESC, DESC])
+    session._buffers = [1]  # buffer 0 is mapped and in use
+    with pytest.raises(RuntimeError, match="dropped"):
+        session.allocate((8, 2), torch.float16, "cuda:0")
+    _wait_for_pool_gone(store)
+    conn.close()
+    thread.join(timeout=10)
+    store.close()
+
+
+def _wait_for_pool_gone(store, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with store._cond:
+            pool = store._pool
+            if pool is None or (not pool.fds and not pool.complete):
+                return
+        time.sleep(0.01)
+    raise AssertionError("the daemon still holds the pool")
 
 
 def test_pool_without_buffers_is_never_handed_over():
