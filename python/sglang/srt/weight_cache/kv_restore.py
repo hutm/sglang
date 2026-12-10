@@ -62,8 +62,10 @@ has ended plus a grace period. Its later commits are ignored.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import pickle
 import socket
 import threading
 import time
@@ -724,7 +726,12 @@ class KvRestoreSession:
         self._conn.settimeout(None)
         self._warm_up()
         if self._mode == "standby":
-            self._held = allocator.alloc(allocator.available_size())
+            # Page ids, so that promotion frees them without the sort that
+            # free() runs over every token of the pool.
+            pages = allocator.get_all_free_pages()
+            if allocator.alloc_pages(pages) is None:
+                raise RuntimeError("[KvRestore] a standby cannot take every page")
+            self._held = pages
             return
         if self._mode == "restore":
             pages = self._adopt(self._handover, grace_s=_RESTORE_GRACE_S)
@@ -804,30 +811,55 @@ class KvRestoreSession:
         except OSError as e:
             reply = {"status": f"error: {e}"}
         t1 = time.perf_counter()
-        if not _all_ranks(reply["status"] == "promoted"):
+        agreed = self._agree(reply, grace_s=grace_s, ok=reply["status"] == "promoted")
+        t2 = time.perf_counter()
+        if not agreed.ok:
             raise RuntimeError(
                 f"[KvRestore] promotion failed on at least one rank (this rank: "
                 f"{reply['status']}); the standby is unchanged, retry"
             )
-        t2 = time.perf_counter()
         self._conn.settimeout(None)
         allocator = self._tree_cache.token_to_kv_pool_allocator
-        allocator.free(self._held)
+        allocator.free_page_ids(self._held)
         self._held = None
-        self._mode = "restore"
-        self._promoted_pages = self._adopt(reply, grace_s=grace_s)
-        self._start_streaming()
         t3 = time.perf_counter()
+        self._mode = "restore"
+        self._promoted_pages = self._adopt_agreed(reply, agreed)
+        t4 = time.perf_counter()
+        self._start_streaming()
+        t5 = time.perf_counter()
         logger.info(
-            f"[KvRestore] promoted in {(t3 - t0) * 1e3:.1f} ms: daemon "
+            f"[KvRestore] promoted in {(t5 - t0) * 1e3:.1f} ms: daemon "
             f"{(t1 - t0) * 1e3:.1f}, rank agreement {(t2 - t1) * 1e3:.1f}, "
-            f"adopt {(t3 - t2) * 1e3:.1f}"
+            f"free held {(t3 - t2) * 1e3:.1f}, adopt {(t4 - t3) * 1e3:.1f}, "
+            f"start streaming {(t5 - t4) * 1e3:.1f}"
         )
         return self._promoted_pages, self._quarantine.page_count()
 
+    def _agree(
+        self, handover: Dict[str, Any], *, grace_s: float, ok: bool = True
+    ) -> _Agreement:
+        """The TP ranks' one round of agreement on an adoption: whether every
+        rank got here, the entries and live pages to adopt and quarantine, the
+        grace left and whether every predecessor is gone."""
+        t0 = time.perf_counter()
+        gone = handover.get("writer_gone_s")
+        agreed = _agree_adoption(
+            ok=ok,
+            entries=[tuple(e) for e in handover.get("directory", ())],
+            live=list(handover.get("live", ())),
+            remaining_s=grace_s if gone is None else max(0.0, grace_s - gone),
+            old_gone=not handover.get("old_writer_alive", False),
+        )
+        agreed.took_s = time.perf_counter() - t0
+        return agreed
+
     def _adopt(self, handover: Dict[str, Any], *, grace_s: float) -> int:
-        """Import the agreed directory and start the quarantine of the
+        """Agree on and import the directory and start the quarantine of the
         predecessors' uncommitted pages; returns the number of adopted pages."""
+        return self._adopt_agreed(handover, self._agree(handover, grace_s=grace_s))
+
+    def _adopt_agreed(self, handover: Dict[str, Any], agreed: _Agreement) -> int:
         tw = time.perf_counter()
         # Separates waiting for the GPU (e.g. a dying predecessor's context on
         # the same device) from the adoption's own work in the log below.
@@ -835,34 +867,29 @@ class KvRestoreSession:
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         t0 = time.perf_counter()
-        entries = [tuple(e) for e in handover["directory"]]
-        entries, live = _agree_across_tp(entries, handover["live"])
+        adopted_tokens = import_directory(
+            self._tree_cache, agreed.entries, self._page_size
+        )
         t1 = time.perf_counter()
-        adopted_tokens = import_directory(self._tree_cache, entries, self._page_size)
-        t2 = time.perf_counter()
-        gone = handover["writer_gone_s"]
         q = self._quarantine
         q.active = True
         # Seconds of grace still to run once every rank's predecessor is gone.
-        q.remaining_s = _max_across_tp(
-            grace_s if gone is None else max(0.0, grace_s - gone)
-        )
+        q.remaining_s = agreed.remaining_s
         q.old_gone = not handover["old_writer_alive"]
         if not q.old_gone:
             threading.Thread(
                 target=self._read_notes, name="kv-restore-notes", daemon=True
             ).start()
-        self._withdraw(set(live))
-        t3 = time.perf_counter()
-        self._sync_state(all_gone=_all_ranks(q.old_gone))
+        self._withdraw(set(agreed.live))
+        t2 = time.perf_counter()
+        self._sync_state(all_gone=agreed.all_gone)
         logger.info(
             f"[KvRestore] adopted {adopted_tokens // self._page_size} pages; "
             f"quarantined {q.page_count()}; predecessor "
             f"{'gone' if q.old_gone else 'still connected (fenced)'} "
-            f"(gpu wait {(t0 - tw) * 1e3:.1f} ms, agree {(t1 - t0) * 1e3:.1f} ms, "
-            f"import {(t2 - t1) * 1e3:.1f} ms, "
-            f"quarantine {(t3 - t2) * 1e3:.1f} ms, "
-            f"final agreement {(time.perf_counter() - t3) * 1e3:.1f} ms)"
+            f"(gpu wait {(t0 - tw) * 1e3:.1f} ms, agree {agreed.took_s * 1e3:.1f} ms, "
+            f"import {(t1 - t0) * 1e3:.1f} ms, "
+            f"quarantine {(t2 - t1) * 1e3:.1f} ms)"
         )
         return adopted_tokens // self._page_size
 
@@ -891,12 +918,19 @@ class KvRestoreSession:
         if not pages:
             return
         allocator = self._tree_cache.token_to_kv_pool_allocator
-        free = set(allocator.get_all_free_pages().tolist())
+        wanted = torch.tensor(sorted(pages), dtype=torch.int64, device=allocator.device)
+
+        def free_among_wanted() -> Set[int]:
+            # Only the wanted pages are looked up, not the whole free list.
+            free_mask = torch.isin(wanted, allocator.get_all_free_pages())
+            return set(wanted[free_mask].tolist())
+
+        free = free_among_wanted()
         in_use = pages - free
         held = set()
         if in_use:
             held = self._tree_cache.evict_pages(in_use)
-            free = set(allocator.get_all_free_pages().tolist())
+            free = free_among_wanted()
         claim = sorted(p for p in pages if p in free)
         if claim:
             self._quarantine_claim(torch.tensor(claim, dtype=torch.int64))
@@ -934,6 +968,7 @@ class KvRestoreSession:
         q = self._quarantine
         if not q.active:
             return
+        t0 = time.perf_counter()
         allocator = self._tree_cache.token_to_kv_pool_allocator
         with q.lock:
             pending, q.pending = q.pending, set()
@@ -963,6 +998,8 @@ class KvRestoreSession:
                 .to(allocator.device),
             )
         self._sync_state(all_gone=all(g[1] for g in gathered))
+        q.syncs += 1
+        q.sync_s += time.perf_counter() - t0
         if gathered[0][2]:
             self.release_quarantine()
 
@@ -980,7 +1017,7 @@ class KvRestoreSession:
 
     @property
     def held_tokens(self) -> int:
-        held = 0 if self._held is None else self._held.numel()
+        held = 0 if self._held is None else self._held.numel() * self._page_size
         freed = 0
         if self._tree_cache is not None:
             allocator = self._tree_cache.token_to_kv_pool_allocator
@@ -996,6 +1033,7 @@ class KvRestoreSession:
         if not q.active:
             return 0
         count = q.page_count()
+        syncs, sync_s = q.syncs, q.sync_s
         allocator = self._tree_cache.token_to_kv_pool_allocator
         for indices in q.indices:
             allocator.free(indices)
@@ -1004,7 +1042,10 @@ class KvRestoreSession:
         for ids in allocator.withheld_freed:
             allocator.free_page_ids(ids)
         allocator.withheld_freed = []
-        logger.info(f"[KvRestore] released {count} quarantined pages")
+        logger.info(
+            f"[KvRestore] released {count} quarantined pages ({syncs} syncs "
+            f"took {sync_s * 1e3:.1f} ms of scheduler time)"
+        )
         return count
 
     def needs_sync(self, now: float) -> bool:
@@ -1033,6 +1074,8 @@ class _Quarantine:
         self.remaining_s = 0.0
         self.deadline: Optional[float] = None
         self.last_sync = 0.0
+        self.syncs = 0
+        self.sync_s = 0.0
 
     def add(self, pages: List[int], indices: torch.Tensor) -> None:
         self.pages.update(pages)
@@ -1071,42 +1114,74 @@ def _gather_tp(obj):
     return out
 
 
-def _all_ranks(flag: bool) -> bool:
-    from sglang.srt.utils.cuda_vmm_utils import all_ranks_ok
+class _Agreement(msgspec.Struct):
+    """What the TP ranks agreed on for an adoption (same on every rank)."""
 
-    group = _tp_group()
-    return flag if group is None else all_ranks_ok(group.cpu_group, flag)
+    ok: bool  # every rank's promotion succeeded
+    entries: List[PageEntry]
+    live: List[int]
+    remaining_s: float  # grace still to run: the longest over the ranks
+    all_gone: bool  # every rank's predecessor has disconnected
+    took_s: float = 0.0
 
 
-def _max_across_tp(value: float) -> float:
+def _digest(entries: List[PageEntry], live: List[int]) -> bytes:
+    return hashlib.blake2b(
+        pickle.dumps((entries, live), protocol=5), digest_size=16
+    ).digest()
+
+
+def _agree_adoption(
+    *,
+    ok: bool,
+    entries: List[PageEntry],
+    live: List[int],
+    remaining_s: float,
+    old_gone: bool,
+) -> _Agreement:
+    """One round of TP agreement for an adoption (across nodes each gloo round
+    costs ten to tens of milliseconds, and four of them were run in a row).
+
+    TP ranks keep identical radix caches and allocators, but each rank's
+    daemon may have seen a different last commit: import only the entries
+    every rank has, and quarantine every page any rank saw live. Ranks first
+    exchange a digest of their entries and live pages; when they all match
+    (the usual case) that is the only exchange, and no directory is pickled
+    across the ranks. Otherwise they exchange the full lists.
+    """
     group = _tp_group()
     if group is None:
-        return value
-    values = [None] * group.world_size
-    torch.distributed.all_gather_object(values, value, group=group.cpu_group)
-    return max(values)
-
-
-def _agree_across_tp(
-    entries: List[PageEntry], live: List[int]
-) -> Tuple[List[PageEntry], List[int]]:
-    """TP ranks keep identical radix caches and allocators, but each rank's
-    daemon may have seen a different last commit. Import only entries every
-    rank has, and quarantine every page any rank saw live; both results are
-    identical on every rank."""
-    group = _tp_group()
-    if group is None:
-        return entries, list(live)
-    mine = (sorted(entries), sorted(live))
+        return _Agreement(
+            ok=ok,
+            entries=entries,
+            live=sorted(live),
+            remaining_s=remaining_s,
+            all_gone=old_gone,
+        )
     gathered = [None] * group.world_size
+    mine = (ok, _digest(entries, live), remaining_s, old_gone)
     torch.distributed.all_gather_object(gathered, mine, group=group.cpu_group)
-    common = set(gathered[0][0])
+    agreement = dict(
+        ok=all(g[0] for g in gathered),
+        remaining_s=max(g[2] for g in gathered),
+        all_gone=all(g[3] for g in gathered),
+    )
+    if len({g[1] for g in gathered}) == 1:
+        return _Agreement(entries=entries, live=sorted(live), **agreement)
+    full = [None] * group.world_size
+    torch.distributed.all_gather_object(
+        full, (sorted(entries), sorted(live)), group=group.cpu_group
+    )
+    common = set(full[0][0])
     every_live: Set[int] = set()
-    for rank_entries, rank_live in gathered:
+    for rank_entries, rank_live in full:
         common &= set(rank_entries)
         every_live.update(rank_live)
-    agreed = [e for e in gathered[0][0] if e in common]
-    return agreed, sorted(every_live)
+    return _Agreement(
+        entries=[e for e in full[0][0] if e in common],
+        live=sorted(every_live),
+        **agreement,
+    )
 
 
 class LivePageListener:
