@@ -1,6 +1,6 @@
 <!--
 Template: sgl-project/sglang "Feature request" issue form (SGLang has no RFC template; RFCs are posted through it).
-Title: [Feature] [RFC] Keep the KV cache and radix cache across server restarts (KV restore on the weight cache daemon)
+Title: [Feature] [RFC] Keep the KV cache and radix cache across server restarts (on the weight cache daemon)
 Fields of the form: Checklist, Motivation, Related resources. The "##" sections below are free-form
 sections inside Motivation; paste everything from "### Motivation
 
@@ -21,11 +21,11 @@ Servers restart for ordinary reasons: a crash, an out-of-memory kill, a node dra
 
 A second step, a warm standby server that takes over from a failed one within one to two seconds, already works in a prototype. It needs more API and some hardening, so it is summarised at the end and would get its own RFC.
 
-It builds on the `vmm_fd` weight transport that `sgl-project/sglang#46953` merged (`--weight-cache-transport vmm_fd`). KV restore itself does not need that transport, but it is the combination we test. `sgl-project/sglang#46953` lists "release and re-attach the KV cache together with the weights" among its planned follow-ups; this RFC covers the restart half of that item (the KV cache outlives the server and a new server re-attaches it), and we would like to coordinate with the authors of `sgl-project/sglang#46953` so the two efforts end up as one design. We did not find other KV restore work in SGLang: the "KV Restore?" heading on `sgl-project/sglang#33522` is empty and its "KV reuse" and "standby orchestration ... KV handoff" items are unclaimed.
+It builds on the `vmm_fd` weight transport that `sgl-project/sglang#46953` merged (`--weight-cache-transport vmm_fd`). KV persistence itself does not need that transport, but it is the combination we test. `sgl-project/sglang#46953` lists "release and re-attach the KV cache together with the weights" among its planned follow-ups; this RFC covers the restart half of that item (the KV cache outlives the server and a new server re-attaches it), and we would like to coordinate with the authors of `sgl-project/sglang#46953` so the two efforts end up as one design. We did not find other KV persistence work in SGLang: the "KV Restore?" heading on `sgl-project/sglang#33522` is empty and its "KV reuse" and "standby orchestration ... KV handoff" items are unclaimed.
 
 ## How it works
 
-1. **The daemon holds the KV memory as file descriptors.** With KV restore on, the server allocates its KV buffers as exportable CUDA VMM memory, using the in-tree `cuda_vmm_utils`, and passes their POSIX fds to its daemon. Holding an fd keeps the memory alive after the server exits. The daemon makes no CUDA calls for KV.
+1. **The daemon holds the KV memory as file descriptors.** With KV persistence on, the server allocates its KV buffers as exportable CUDA VMM memory, using the in-tree `cuda_vmm_utils`, and passes their POSIX fds to its daemon. Holding an fd keeps the memory alive after the server exits. The daemon makes no CUDA calls for KV.
 2. **The open connection is the writer lease.** The server keeps one session open. When it dies, the daemon sees end-of-file and releases the lease, but keeps the fds and the directory.
 3. **The daemon keeps a page directory of the radix cache.** For each page it stores the page id, the parent page, the tokens, the extra key and the cache salt:
    - **commit**: pages are sent only after the forward that wrote them has finished. Overlap scheduling can stash a chunked prefill while that chunk is still running, so the server records an event on the forward stream at insert time and commits once the event completes.
@@ -80,7 +80,7 @@ The key sent with `kv_attach` is:
 
 - the weight cache `CacheConfig` the daemon already matches on (model and architecture, quantization, parallel layout and ranks, dtype, revision, device capability, torch version);
 - the KV layout: page size (`--page-size`), `--kv-cache-dtype` and the indexer KV cache dtype, which decide how a page id maps to token slots and what its bytes mean;
-- the KV restore protocol version.
+- the KV persistence protocol version.
 
 The shape of the KV buffers is checked when the server allocates them, against the descriptors the daemon holds: same dtype and number of dimensions, and each wanted buffer may be equal to or a leading part of the held one along one dimension (the token or page rows). If the key differs, the daemon drops the old pool and the server starts fresh. If the key matches but a buffer does not fit (another attention layout, for example), the server sends `kv_discard` and the daemon drops the pool: when it is the first buffer the server continues with a fresh pool, otherwise (buffers already mapped are in use) startup fails with an error that names the buffer and asks for a restart. Nothing of a pool that does not fit is ever adopted.
 
@@ -97,8 +97,8 @@ KV sizing counts the held pool as available memory, the same way `preloaded_weig
 | A directory chain is incomplete (orphan page) | Those pages are skipped. A shared prefix is claimed once, never twice. |
 | Daemon dies or restarts | The pool is dropped; the next server starts fresh. With `vmm_fd` a running server keeps its own mapping and keeps serving. |
 | Server shuts down gracefully | The pool is kept, because the next start is the point. Use `kv_drop` to free it. |
-| HiCache, a memory saver or KV cache sharding is enabled | KV restore turns itself off with a warning. HiCache demotes device KV without a device-remove notice, a memory saver would release KV under the daemon, and KV cache sharding allocates scratch outside the pool's buffers. |
-| Rust TreeCore | Not used: with KV restore the tree core selection falls back to the Python TreeCore, because the Rust core does not report page placements. If a different core is somehow in use, startup fails instead of silently committing nothing. |
+| HiCache, a memory saver or KV cache sharding is enabled | KV persistence turns itself off with a warning. HiCache demotes device KV without a device-remove notice, a memory saver would release KV under the daemon, and KV cache sharding allocates scratch outside the pool's buffers. |
+| Rust TreeCore | Not used: with KV persistence the tree core selection falls back to the Python TreeCore, because the Rust core does not report page placements. If a different core is somehow in use, startup fails instead of silently committing nothing. |
 
 ## Warmup on a restored pool
 
@@ -108,7 +108,7 @@ CUDA graph capture writes KV through the reserved padding slot, never through re
 
 They are small and opt-in:
 
-- **KV buffer allocation.** The KV pools allocate their buffers through one hook (`_kv_buffer_alloc`), which KV restore supplies.
+- **KV buffer allocation.** The KV pools allocate their buffers through one hook (`_kv_buffer_alloc`), which KV persistence supplies.
 - **Claim specific pages.** `allocator.alloc_pages(page_ids)` claims specific free pages, and `UnifiedRadixCache.import_prefix(key, page_ids, cached_prefix_pages=, claimed=)` inserts them as a cached prefix. Adoption claims pages on the host and uses a constant number of GPU syncs.
 - **`KVCacheEventRecorder.placement_listener`.** It is notified of device stores and removes whether or not KV events are on.
 - **`allocator.page_listener`.** It is told which pages are allocated and released, before the forward that writes them. This feeds `kv_live`.
@@ -121,14 +121,14 @@ KV events are close, but the directory needs page slots and a strict order: comm
 
 These are complementary.
 
-| | HiCache / LMCache / Mooncake / NIXL storage | KV restore v1 |
+| | HiCache / LMCache / Mooncake / NIXL storage | KV persistence v1 |
 |---|---|---|
 | Where KV lives across a restart | Host memory, disk or a remote store | The same GPU memory, unchanged |
 | Cost to get it back | A load back per hit, after the server is up | None: the memory is mapped at startup |
 | After a crash | Only what was written through before the crash | Everything committed before the crash |
 | Scope | Across GPUs and nodes; capacity beyond HBM | Same GPU only; capacity is the HBM pool |
 
-`sgl-project/sglang#46953` notes that with `--enable-memory-saver` the KV cache already sits in CUDA VMM memory that keeps its addresses across pause and resume; that keeps KV within one process's lifetime, while KV restore keeps it across processes. The transfer layer still sees an ordinary KV buffer. Where it is not a fit: moving KV to another GPU or node, capacity beyond HBM, HiCache today, a daemon that restarts together with the server (including the engine-spawned `--weight-cache-mode daemon`), and several servers writing one GPU's KV at once (`sgl-project/sglang#35648` proposed that; it is closed). Engine initialization snapshots (`sgl-project/sglang#43965`, `sgl-project/sglang#40736`) restore an initialized engine but explicitly not its KV cache, and AOT KV cartridges (`sgl-project/sglang#53151`) load precomputed prefixes; both are complementary. `sgl-project/sglang#44241` adds a weight-only warm standby for DeepSeek V4.1 on the weight cache daemon; the phase 2 standby below would add the KV pool to that kind of standby.
+`sgl-project/sglang#46953` notes that with `--enable-memory-saver` the KV cache already sits in CUDA VMM memory that keeps its addresses across pause and resume; that keeps KV within one process's lifetime, while KV persistence keeps it across processes. The transfer layer still sees an ordinary KV buffer. Where it is not a fit: moving KV to another GPU or node, capacity beyond HBM, HiCache today, a daemon that restarts together with the server (including the engine-spawned `--weight-cache-mode daemon`), and several servers writing one GPU's KV at once (`sgl-project/sglang#35648` proposed that; it is closed). Engine initialization snapshots (`sgl-project/sglang#43965`, `sgl-project/sglang#40736`) restore an initialized engine but explicitly not its KV cache, and AOT KV cartridges (`sgl-project/sglang#53151`) load precomputed prefixes; both are complementary. `sgl-project/sglang#44241` adds a weight-only warm standby for DeepSeek V4.1 on the weight cache daemon; the phase 2 standby below would add the KV pool to that kind of standby.
 
 ## Results
 
@@ -141,7 +141,7 @@ The stall is the time that streams which were generating when the active server 
 
 On determinism: greedy outputs after a restore equal those of a run that hit the same cache, not necessarily those of a cold run, because a cached and an uncached prefill can differ numerically. The tests turn on `--enable-deterministic-inference --attention-backend fa4` so that the comparison is exact. Without it, a cache hit alone can flip a greedy token.
 
-A restart still pays for process start, tokenizer setup and CUDA graph capture; KV restore removes the weight load and the recomputation of prompts, not those. We therefore do not claim a faster time to ready.
+A restart still pays for process start, tokenizer setup and CUDA graph capture; KV persistence removes the weight load and the recomputation of prompts, not those. We therefore do not claim a faster time to ready.
 
 Single node, large model (Qwen3-235B-A22B-FP8 on B200, TP4, one node, through NVIDIA Dynamo, `ai-dynamo/dynamo#15954`, open), build of 2026-11-20: standby stall of 1404 ms and 1380 ms in two trials.
 
@@ -150,11 +150,12 @@ Multi-node runs (TP8 and TP16 across two nodes) are being re-measured on the bui
 ## Limits in v1
 
 - Opt-in, client-mode servers only, against a standalone daemon.
-- The radix cache must be on: with `--disable-radix-cache` startup fails with KV restore.
+- The radix cache must be on: with `--disable-radix-cache` startup fails with KV persistence.
 - Python TreeCore only.
-- No HiCache, no memory saver and no KV cache sharding. The server logs a warning and runs without KV restore.
+- No HiCache, no memory saver and no KV cache sharding. The server logs a warning and runs without KV persistence.
 - The hooks cover the paged and token allocators only. SWA and hybrid pools and NPU allocators are not covered yet.
-- Data-parallel attention (`--attn-dp-size` above 1) and pipeline parallelism (`--pp-size` above 1) are not supported; the server refuses them at startup with KV restore on. Speculative decoding is refused with the weight cache on (`--weight-cache-mode` with `--speculative-algorithm`).
+- Multimodal prefixes are restored without their media identity, so after a restart image requests do not reuse them (text requests do). This loses hits but cannot reuse wrong KV: a request with a media identity never matches an identity-less entry. Carrying the media identity through the daemon is a follow-up.
+- Data-parallel attention (`--attn-dp-size` above 1) and pipeline parallelism (`--pp-size` above 1) are not supported; the server refuses them at startup with KV persistence on. Speculative decoding is refused with the weight cache on (`--weight-cache-mode` with `--speculative-algorithm`).
 - A retained pool keeps its GPU memory after the server exits, until a matching server attaches, the pool is dropped, or the daemon stops.
 - The restart path is tested end to end at TP1. The e2e test covers dense Qwen3-0.6B and MoE Qwen3-30B-A3B-FP8; our recorded runs are of the dense model, and the MoE case still has to run. Standby runs cover TP2 on one machine and TP4 on one node so far.
 
@@ -182,19 +183,19 @@ Standby is measured at TP2 on one machine and at TP4 on one node so far; multi-n
 5. `up/sglang-restart/05-kv-adopt-and-quarantine`: [Feat] weight_cache: Adopt the retained directory on restart and quarantine the dying writer's pages
 6. `up/sglang-restart/06-kv-drop-status-cli`: [Feat] weight_cache: Add kv_drop and a status CLI to free the retained KV
 7. `up/sglang-restart/07-kv-layout-key`: [Feat] weight_cache: Key the retained KV pool by page size and KV dtype and drop a pool that does not fit
-8. `up/sglang-restart/08-kv-restore-docs`: [Doc] weight_cache: Document --weight-cache-kv-restore and KV restore
-9. `up/sglang-restart/09-restart-tests-deterministic`: [Test] weight_cache: Compare KV restore restarts under deterministic inference
+8. `up/sglang-restart/08-kv-restore-docs`: [Doc] weight_cache: Document --weight-cache-kv-restore and KV persistence
+9. `up/sglang-restart/09-restart-tests-deterministic`: [Test] weight_cache: Compare KV persistence restarts under deterministic inference
 
 The `vmm_fd` weight transport is not part of these PRs: it is in main through `sgl-project/sglang#46953`.
 
-Independent of this stack and reviewable on their own: "[Fix] weight_cache: Serve weights and module attributes that post-load processing changed" (block-FP8 on SM100 in client mode; a test that combines it with KV restore follows once both land) and "[Perf] distributed: Pre-warm every group's communicators with --pre-warm-nccl" (the standby relies on it).
+Independent of this stack and reviewable on their own: "[Fix] weight_cache: Serve weights and module attributes that post-load processing changed" (block-FP8 on SM100 in client mode; a test that combines it with KV persistence follows once both land) and "[Perf] distributed: Pre-warm every group's communicators with --pre-warm-nccl" (the standby relies on it).
 
 ## Questions for maintainers
 
 - Should `kv_status` / `kv_drop` live in the status CLI that `sgl-project/sglang#39256` (open) proposes? Our PR adds a small `weight_cache/status.py` with only these two; we would fold it into `sgl-project/sglang#39256` if that lands first.
 - Should graceful shutdown keep the pool (proposed) or drop it by default?
-- HiCache: would a device-remove notice on demotion be acceptable, so that KV restore can work with HiCache later? How does this relate to the HiCache linker work on `sgl-project/sglang#43098`?
-- Should the Rust TreeCore report page placements, so KV restore is not tied to the Python core?
+- HiCache: would a device-remove notice on demotion be acceptable, so that KV persistence can work with HiCache later? How does this relate to the HiCache linker work on `sgl-project/sglang#43098`?
+- Should the Rust TreeCore report page placements, so KV persistence is not tied to the Python core?
 
 ### Related resources
 
