@@ -4,9 +4,13 @@ commit/evict ordering (CPU)."""
 import os
 import socket
 import threading
+from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.weight_cache import kv_restore
 from sglang.srt.weight_cache.protocol import recv_msg, send_msg
 from sglang.srt.weight_cache.transport import recv_fds, send_fds
@@ -167,3 +171,81 @@ def test_session_is_off_when_the_pool_is_busy_or_the_daemon_is_gone(tmp_path):
     )
     session.attach()
     assert session.mode == "off"
+
+
+def _paged(num_pages: int = 16):
+    return PagedTokenToKVPoolAllocator(
+        size=num_pages * PAGE,
+        page_size=PAGE,
+        dtype=torch.bfloat16,
+        device="cpu",
+        kvcache=SimpleNamespace(),
+        need_sort=True,
+    )
+
+
+def _tokens(*pages):
+    return [t for p in pages for t in range(p * 10, p * 10 + PAGE)]
+
+
+class _FakeEvent:
+    done = False
+
+    def record(self, stream):
+        pass
+
+    def query(self):
+        return _FakeEvent.done
+
+
+def _node(value, tokens, parent):
+    node = SimpleNamespace(key=RadixKey(tokens), parent=parent, component_data={})
+    node.component_data = [SimpleNamespace(value=None) for _ in ComponentType]
+    node.component_data[ComponentType.FULL].value = (
+        None if value is None else torch.tensor(value)
+    )
+    return node
+
+
+def test_commit_waits_for_the_forward_and_eviction_cancels_it(monkeypatch):
+    # A chunked prefill can be inserted while its forward still runs; its pages
+    # must not reach the daemon until that forward finished, and an eviction
+    # in between must win.
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    sent = []
+    listener = kv_restore.DirectoryListener(
+        send=sent.append, page_size=PAGE, stream=None
+    )
+    listener._stream = object()  # record events, flush by hand
+    root = _node([], [], None)
+    a = _node(list(range(8, 16)), _tokens(2, 3), root)  # pages 2, 3
+    b = _node(list(range(20, 24)), _tokens(5), a)  # page 5
+    _FakeEvent.done = False
+    listener.on_device_store(a)
+    listener.on_device_store(b)
+    listener._flush_locked()
+    assert sent == []
+    listener.on_device_remove(b)
+    _FakeEvent.done = True
+    listener._flush_locked()
+    assert sent[0] == {"type": "kv_evict", "page_ids": [5]}
+    assert sent[1]["type"] == "kv_commit"
+    assert [p[:2] for p in sent[1]["pages"]] == [(2, -1), (3, 2)]
+    assert len(sent) == 2
+
+
+def test_live_pages_report_frees_with_the_next_allocation():
+    # Allocations are sent at once (before the KV is written); frees ride the
+    # next allocation, which they must precede so a reused page stays live.
+    sent = []
+    listener = kv_restore.LivePageListener(send=sent.append)
+    allocator = _paged()
+    allocator.page_listener = listener
+    first = allocator.alloc(2 * PAGE)
+    allocator.free(first)
+    assert len(sent) == 1
+    second = allocator.alloc(PAGE)
+    assert sent[1]["remove"] == sorted(sent[0]["add"])
+    assert sent[1]["add"] == (second[::PAGE] // PAGE).tolist()
+    allocator.clear()
+    assert sent[-1]["reset"] is True

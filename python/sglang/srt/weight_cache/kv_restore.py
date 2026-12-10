@@ -40,7 +40,7 @@ import os
 import socket
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import msgspec
 import torch
@@ -385,14 +385,34 @@ class KvRestoreSession:
         return tensor
 
     def finish(self, tree_cache, forward_stream: Optional[torch.cuda.Stream]) -> None:
-        """Seal the layout of the KV buffers with the daemon."""
+        """Seal the layout and start streaming directory updates from
+        ``tree_cache`` to the daemon."""
         if self._mode in (None, "off"):
             return
+        from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+            UnifiedTreeCore,
+        )
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        if not isinstance(tree_cache, UnifiedRadixCache) or tree_cache.disable:
+            raise RuntimeError(
+                "[KvRestore] needs the radix cache (UnifiedRadixCache) enabled; "
+                "drop --weight-cache-kv-restore"
+            )
+        if not isinstance(tree_cache.tree_core, UnifiedTreeCore):
+            # Other cores do not report per-node device stores/removes, so the
+            # directory would silently stay empty.
+            raise RuntimeError(
+                f"[KvRestore] needs the Python TreeCore, got "
+                f"{type(tree_cache.tree_core).__name__}"
+            )
         if self._mode == "restore" and len(self._buffers) != len(self._restore_descs):
             raise RuntimeError(
                 f"[KvRestore] the engine allocated {len(self._buffers)} KV buffers "
                 f"but the daemon's pool has {len(self._restore_descs)}"
             )
+        self._tree_cache = tree_cache
+        self._forward_stream = forward_stream
         allocator = tree_cache.token_to_kv_pool_allocator
         if self._mode == "fresh":
             self._send(
@@ -403,6 +423,151 @@ class KvRestoreSession:
                 }
             )
         self._conn.settimeout(None)
+        self._start_streaming()
+
+    def _start_streaming(self) -> None:
+        tree_cache = self._tree_cache
+        tree_cache.tree_core.kv_events.placement_listener = DirectoryListener(
+            send=self._send,
+            page_size=self._page_size,
+            stream=self._forward_stream,
+        )
+        tree_cache.token_to_kv_pool_allocator.page_listener = LivePageListener(
+            send=self._send
+        )
+
+
+class LivePageListener:
+    """Reports the writer's allocated pages before the forward that writes
+    them runs, and their release (batched with the next allocation; a late
+    release only widens a future quarantine)."""
+
+    def __init__(self, *, send: Callable[[Dict[str, Any]], None]):
+        self._send = send
+        self._released: List[torch.Tensor] = []
+
+    def on_pages_allocated(self, page_ids: torch.Tensor) -> None:
+        removed: List[int] = []
+        if self._released:
+            removed = torch.cat(self._released).tolist()
+            self._released = []
+        self._send({"type": "kv_live", "add": page_ids.tolist(), "remove": removed})
+
+    def on_pages_released(self, page_ids: torch.Tensor) -> None:
+        self._released.append(page_ids.reshape(-1))
+
+    def on_pages_cleared(self) -> None:
+        self._released = []
+        self._send({"type": "kv_live", "add": [], "remove": [], "reset": True})
+
+
+class DirectoryListener:
+    """Turns the radix cache's device store/remove events into directory
+    commits and evictions on the session.
+
+    A store can precede the forward that writes its pages (overlap scheduling
+    stashes a chunked prefill while that chunk still runs), so commits wait
+    for an event recorded on the forward stream at store time. Evictions are
+    sent at once and drop matching commits still waiting.
+    """
+
+    _FLUSH_INTERVAL_S = 0.005
+
+    def __init__(
+        self,
+        *,
+        send: Callable[[Dict[str, Any]], None],
+        page_size: int,
+        stream: Optional[torch.cuda.Stream],
+    ):
+        self._send = send
+        self._page_size = page_size
+        self._stream = stream
+        self._lock = threading.Lock()
+        self._pending: List[Tuple[Optional[torch.cuda.Event], List[PageEntry]]] = []
+        if stream is not None:
+            threading.Thread(
+                target=self._flush_loop, name="kv-restore-commit", daemon=True
+            ).start()
+
+    def _page_ids(self, value: torch.Tensor) -> List[int]:
+        # One sync per event; only paid with KV restore on.
+        return (value[:: self._page_size] // self._page_size).tolist()
+
+    @staticmethod
+    def _device_value(node) -> Optional[torch.Tensor]:
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+        return node.component_data[ComponentType.FULL].value
+
+    def on_device_store(self, node) -> None:
+        key = node.key
+        value = self._device_value(node)
+        if value is None or key.is_bigram:
+            return
+        page_ids = self._page_ids(value)
+        parent = node.parent
+        parent_page = NO_PARENT_PAGE
+        if parent is not None and parent.parent is not None:
+            parent_value = self._device_value(parent)
+            if parent_value is None or len(parent_value) == 0:
+                return  # parent not on device: chain to the root is broken
+            parent_page = int(parent_value[-1]) // self._page_size
+        tokens = list(key.token_ids[: len(key)])
+        pages = []
+        for i, page_id in enumerate(page_ids):
+            chunk = tuple(tokens[i * self._page_size : (i + 1) * self._page_size])
+            pages.append((page_id, parent_page, chunk, key.extra_key, key.cache_salt))
+            parent_page = page_id
+        event = None
+        if self._stream is not None:
+            event = torch.cuda.Event()
+            event.record(self._stream)
+        with self._lock:
+            self._pending.append((event, pages))
+            if event is None:
+                self._flush_locked()
+
+    def on_device_remove(self, node) -> None:
+        value = self._device_value(node)
+        if value is None:
+            return
+        page_ids = self._page_ids(value)
+        evicted = set(page_ids)
+        with self._lock:
+            self._pending = [
+                (event, [p for p in pages if p[0] not in evicted])
+                for event, pages in self._pending
+            ]
+            self._send({"type": "kv_evict", "page_ids": page_ids})
+
+    def on_all_cleared(self) -> None:
+        with self._lock:
+            self._pending = []
+            self._send({"type": "kv_clear"})
+
+    def _flush_locked(self) -> None:
+        ready: List[PageEntry] = []
+        while self._pending:
+            event, pages = self._pending[0]
+            if event is not None and not event.query():
+                break
+            ready.extend(pages)
+            self._pending.pop(0)
+        if ready:
+            self._send({"type": "kv_commit", "pages": ready})
+
+    def _flush_loop(self) -> None:
+        import time
+
+        while True:
+            time.sleep(self._FLUSH_INTERVAL_S)
+            try:
+                with self._lock:
+                    self._flush_locked()
+            except OSError as e:
+                logger.warning(f"[KvRestore] directory stream closed: {e}")
+                return
 
 
 # ===== Engine wiring =====
