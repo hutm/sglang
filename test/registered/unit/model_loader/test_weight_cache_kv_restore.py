@@ -5,6 +5,8 @@ import os
 import socket
 import threading
 
+import torch
+
 from sglang.srt.weight_cache import kv_restore
 from sglang.srt.weight_cache.protocol import recv_msg, send_msg
 from sglang.srt.weight_cache.transport import recv_fds, send_fds
@@ -90,3 +92,78 @@ def test_pool_without_buffers_is_never_handed_over():
     assert reply == {"status": "fresh"}
     _end(engine, thread)
     store.close()
+
+
+def _fake_daemon(replies):
+    """A unix socket serving ``replies`` (one per connection) and recording the
+    request each connection sent."""
+    import tempfile
+
+    path = os.path.join(tempfile.mkdtemp(), "d.sock")
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(path)
+    server.listen(4)
+    seen = []
+
+    def serve():
+        for reply, fds in replies:
+            conn, _ = server.accept()
+            seen.append(recv_msg(conn))
+            send_msg(conn, reply)
+            if fds:
+                send_fds(conn, fds)
+            conn.close()
+        server.close()
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    return path, seen, thread
+
+
+def test_session_attach_follows_the_daemons_answer():
+    # fresh: the session writes a new pool
+    path, seen, thread = _fake_daemon([({"status": "fresh"}, None)])
+    session = kv_restore.KvRestoreSession(path, KEY, page_size=PAGE)
+    session.attach()
+    thread.join(timeout=10)
+    assert session.mode == "fresh" and session.restored_bytes == 0
+    assert seen[0]["type"] == "kv_attach" and seen[0]["key"]["model_path"] == "m"
+
+    # restore: the daemon's buffers (and their fds) are mapped instead
+    read_fd, write_fd = os.pipe()
+    os.close(write_fd)
+    reply = {
+        "status": "restore",
+        "buffers": [DESC],
+        "token_capacity": 16,
+        "directory": [],
+        "live": [],
+        "writer_gone_s": None,
+    }
+    path, seen, thread = _fake_daemon([(reply, [read_fd])])
+    session = kv_restore.KvRestoreSession(path, KEY, page_size=PAGE)
+    session.attach()
+    thread.join(timeout=10)
+    os.close(read_fd)
+    assert session.mode == "restore"
+    assert session.restored_bytes == DESC[2]
+    assert session.restored_token_capacity == 16
+    for fd in session._restore_fds:
+        os.close(fd)
+
+
+def test_session_is_off_when_the_pool_is_busy_or_the_daemon_is_gone(tmp_path):
+    path, _, thread = _fake_daemon([({"status": "busy"}, None)])
+    session = kv_restore.KvRestoreSession(path, KEY, page_size=PAGE)
+    session.attach()
+    thread.join(timeout=10)
+    assert session.mode == "off"
+    # Off sessions hand out plain memory and never touch the daemon.
+    tensor = session.allocate((2, 2), torch.float32, "cpu")
+    assert tensor.shape == (2, 2)
+
+    session = kv_restore.KvRestoreSession(
+        str(tmp_path / "missing.sock"), KEY, page_size=PAGE
+    )
+    session.attach()
+    assert session.mode == "off"
